@@ -785,6 +785,51 @@ fn onnx_eval_node_ext(
         env.insert(out_name.clone(), onnx_tensor_from_ctx(ctx, out_name, y_t)?)
         return true
     }
+    if op == "ConvTranspose" {
+        let .Some(x_in) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ConvTranspose X" } }
+        let .Some(w_in) = onnx_lookup(env, prog, inputs, node.inputs[1u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ConvTranspose W" } }
+        if x_in.dims.len() != 4u64 || w_in.dims.len() != 4u64 {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX ConvTranspose expects NCHW input and 4D weights" }
+        }
+        let auto_pad = ""
+        for i in 0u64..node.attrs.len() {
+            if node.attrs[i].name == "auto_pad" { auto_pad = node.attrs[i].s_val.clone() }
+        }
+        if !auto_pad.is_empty() && auto_pad != "NOTSET" {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX ConvTranspose auto_pad ${auto_pad}" }
+        }
+        let strides = attr_ints(node, "strides")
+        let pads = attr_ints(node, "pads")
+        let dilations = attr_ints(node, "dilations")
+        let output_padding = attr_ints(node, "output_padding")
+        if strides.is_empty() { strides.push(1i64); strides.push(1i64) }
+        if dilations.is_empty() { dilations.push(1i64); dilations.push(1i64) }
+        if pads.is_empty() { for _i in 0u64..4u64 { pads.push(0i64) } }
+        if output_padding.is_empty() { output_padding.push(0i64); output_padding.push(0i64) }
+        if strides.len() != 2u64 || dilations.len() != 2u64 || pads.len() != 4u64 || output_padding.len() != 2u64 {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX ConvTranspose expects 2D strides, dilations, pads and output_padding" }
+        }
+        if pads[0] != pads[2] || pads[1] != pads[3] {
+            fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX ConvTranspose asymmetric pads" }
+        }
+        let groups = attr_i(node, "group", 1i64)
+        let padding = Vec.new<i64>()
+        padding.push(pads[0])
+        padding.push(pads[1])
+        let ctx = marrow_core.Context.default(0u64)
+        let x_t = ctx.from_f32_slice(x_in.data.view_of(), x_in.dims.view_of(), false)?
+        // ONNX ConvTranspose weights are [in, out/groups, kH, kW], matching Context.convolution transposed layout.
+        let w_t = ctx.from_f32_slice(w_in.data.view_of(), w_in.dims.view_of(), false)?
+        let b_opt: Option<marrow_core.Tensor> = if node.inputs.len() >= 3u64 && !node.inputs[2u64].is_empty() {
+            let .Some(bv) = onnx_lookup(env, prog, inputs, node.inputs[2u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ConvTranspose bias" } }
+            .Some(ctx.from_f32_slice(bv.data.view_of(), bv.dims.view_of(), false)?)
+        } else {
+            .None
+        }
+        let y_t = ctx.convolution(x_t, w_t, b_opt, strides.view_of(), padding.view_of(), dilations.view_of(), true, output_padding.view_of(), groups)?
+        env.insert(out_name.clone(), onnx_tensor_from_ctx(ctx, out_name, y_t)?)
+        return true
+    }
     if op == "BatchNormalization" {
         let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing BN X" } }
         let .Some(scale) = onnx_lookup(env, prog, inputs, node.inputs[1u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing BN scale" } }
@@ -1392,7 +1437,7 @@ pub fn check_onnx_cpu_ops(prog: view OnnxProgram) fails { marrow_core.MarrowErro
             if op == "Add" || op == "Sub" || op == "Mul" || op == "Div" || op == "Pow" { continue }
             if op == "Sqrt" || op == "Tanh" || op == "Erf" || op == "Softmax" { continue }
             if op == "Relu" || op == "Sigmoid" || op == "Silu" || op == "Gelu" { continue }
-            if op == "HardSwish" || op == "HardSigmoid" || op == "Conv" { continue }
+            if op == "HardSwish" || op == "HardSigmoid" || op == "Conv" || op == "ConvTranspose" { continue }
             if op == "Gemm" || op == "MatMul" || op == "Flatten" || op == "Reshape" { continue }
             if op == "MaxPool" || op == "AveragePool" || op == "GlobalAveragePool" { continue }
             if op == "BatchNormalization" || op == "RMSNormalization" || op == "LayerNormalization" { continue }

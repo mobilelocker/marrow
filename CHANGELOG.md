@@ -4,6 +4,8 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+- Run ONNX `ConvTranspose` on CPU through `Context.convolution(..., transposed: true)`, including strides, dilations, groups, symmetric pads and `output_padding`. Asymmetric pads return `UnsupportedOp`. This covers PaddleOCR PP-OCRv4 detection graphs that use pads `[0,0,0,0]`.
+
 ## [0.3.10] - 2027-01-02
 
 - The portable `marrow` launcher checks GitHub for new stable releases in the background during interactive use. Set `MARROW_NO_UPDATE_CHECK=1` to disable reminders.
