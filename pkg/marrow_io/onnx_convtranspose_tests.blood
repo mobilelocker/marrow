@@ -1,0 +1,80 @@
+/// ONNX ConvTranspose CPU coverage for scatter, stride, output padding and groups.
+namespace marrow_io
+
+fn convtranspose_close(actual: f32, expected: f32) -> bool {
+    std.f32.abs(actual - expected) < 1.0e-5f32
+}
+
+test "onnx ConvTranspose scatters a 2x2 kernel onto known values" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let x = onnx_test_operand("X", [1u64, 1u64, 2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+            let w = onnx_test_operand("W", [1u64, 1u64, 2u64, 2u64], [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+            let y = run_single_node("ConvTranspose", [x, w], ["Y"], [])?
+            assert(y[0].dims.len() == 4u64 && y[0].dims[2] == 3u64 && y[0].dims[3] == 3u64)
+            let expected = [1.0f32, 3.0f32, 2.0f32, 4.0f32, 10.0f32, 6.0f32, 3.0f32, 7.0f32, 4.0f32]
+            assert(y[0].data.len() == expected.len())
+            for i in 0u64..expected.len() {
+                assert(convtranspose_close(y[0].data[i], expected[i]))
+            }
+            check_onnx_cpu_ops(OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["X", "W"], output_names: ["Y"],
+                initializers: Map.new<str, OnnxTensor>(), i64_initializers: Map.new<str, Vec<i64>>(),
+                nodes: [OnnxNode { op_type: "ConvTranspose", inputs: ["X", "W"], outputs: ["Y"], attrs: Vec.new<OnnxAttr>() }],
+            })?
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx ConvTranspose stride 2 honors output_padding" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let x = onnx_test_operand("X", [1u64, 1u64, 2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+            let w = onnx_test_operand("W", [1u64, 1u64, 2u64, 2u64], [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+            let attrs = [
+                make_attr_ints("strides", [2i64, 2i64]),
+                make_attr_ints("output_padding", [1i64, 1i64]),
+                make_attr_ints("pads", [0i64, 0i64, 0i64, 0i64]),
+            ]
+            let y = run_single_node("ConvTranspose", [x, w], ["Y"], attrs)?
+            assert(y[0].dims[2] == 5u64 && y[0].dims[3] == 5u64)
+            let expected = [
+                1.0f32, 1.0f32, 2.0f32, 2.0f32, 0.0f32,
+                1.0f32, 1.0f32, 2.0f32, 2.0f32, 0.0f32,
+                3.0f32, 3.0f32, 4.0f32, 4.0f32, 0.0f32,
+                3.0f32, 3.0f32, 4.0f32, 4.0f32, 0.0f32,
+                0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            ]
+            assert(y[0].data.len() == expected.len())
+            for i in 0u64..expected.len() {
+                assert(convtranspose_close(y[0].data[i], expected[i]))
+            }
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx ConvTranspose applies groups independently" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let x = onnx_test_operand("X", [1u64, 2u64, 1u64, 1u64], [2.0f32, 3.0f32])
+            let w = onnx_test_operand("W", [2u64, 1u64, 1u64, 1u64], [4.0f32, 5.0f32])
+            let attrs = [make_attr_i("group", 2i64)]
+            let y = run_single_node("ConvTranspose", [x, w], ["Y"], attrs)?
+            assert(y[0].dims[1] == 2u64 && y[0].data.len() == 2u64)
+            assert(convtranspose_close(y[0].data[0], 8.0f32) && convtranspose_close(y[0].data[1], 15.0f32))
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx ConvTranspose rejects asymmetric pads" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let x = onnx_test_operand("X", [1u64, 1u64, 2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+        let w = onnx_test_operand("W", [1u64, 1u64, 2u64, 2u64], [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        let attrs = [make_attr_ints("pads", [1i64, 0i64, 0i64, 0i64])]
+        let rejected = try {
+            let _y = run_single_node("ConvTranspose", [x, w], ["Y"], attrs)?
+            false
+        } catch { marrow_core.MarrowError.UnsupportedOp { .. } => true, _ => false }
+        assert(rejected)
+    }
+}
