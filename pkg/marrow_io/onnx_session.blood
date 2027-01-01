@@ -323,7 +323,7 @@ fn onnx_sess_run_graph(
                 onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
-        } else if op == "Relu" || op == "Sigmoid" || op == "Silu" || op == "Gelu" || op == "Tanh" || op == "Erf" || op == "Sqrt" {
+        } else if op == "Relu" || op == "Sigmoid" || op == "Silu" || op == "Gelu" || op == "Tanh" || op == "Erf" || op == "Sqrt" || op == "Log" || op == "Sign" {
             let in0 = node.inputs[0u64].clone()
             let is_meta = (on_dev.lookup(in0.clone()) is .Some(false)) &&
                           (op == "Sqrt") &&
@@ -339,6 +339,8 @@ fn onnx_sess_run_graph(
                     else if op == "Gelu" { sess.ctx.gelu(ta, onnx_gelu_tanh(node)?)? }
                     else if op == "Tanh" { sess.ctx.tanh(ta)? }
                     else if op == "Erf" { sess.ctx.erf(ta)? }
+                    else if op == "Log" { sess.ctx.log(ta)? }
+                    else if op == "Sign" { sess.ctx.sign(ta)? }
                     else { sess.ctx.sqrt(ta)? }
                 dev_env.insert(out_name.clone(), ty)
                 on_dev.insert(out_name, true)
@@ -830,6 +832,51 @@ fn onnx_sess_run_graph(
             let ty = onnx_gpu_conv_transpose(mut sess.ctx, tx, tw, b_opt, strides.view_of(), pads.view_of(), dilations.view_of(), output_padding.view_of(), attr_i(node, "group", 1i64))?
             dev_env.insert(out_name.clone(), ty)
             on_dev.insert(out_name, true)
+        } else if op == "GridSample" {
+            let tx = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), allow_pin_const)?
+            let tg = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[1u64].clone(), allow_pin_const)?
+            let align = attr_i(node, "align_corners", 0i64) != 0i64
+            let pad = onnx_grid_padding_mode(onnx_text_or(node, "padding_mode", "zeros"))?
+            let mode = onnx_grid_interp_mode(onnx_text_or(node, "mode", "bilinear"))?
+            let ty = sess.ctx.grid_sampler_2d_ex(tx, tg, align, pad, mode)?
+            dev_env.insert(out_name.clone(), ty)
+            on_dev.insert(out_name, true)
+        } else if op == "Split" {
+            let in0 = node.inputs[0u64].clone()
+            let is_on = (on_dev.lookup(in0.clone()) is .Some(true)) || sess.dev_inits.lookup(in0.clone()).is_some()
+            if is_on {
+                let tx = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, in0, allow_pin_const)?
+                let axis = onnx_axis(attr_i(node, "axis", 0i64), sess.ctx.resolve_meta(tx)?.rank.to_u64())?
+                let dim_sz = sess.ctx.resolve_meta(tx)?.shape[axis]
+                let sizes = Vec.new<u64>()
+                if node.inputs.len() >= 2u64 && !node.inputs[1u64].is_empty() {
+                    if onnx_sess_lookup_i64(env, sess.static_env, prog, inputs, node.inputs[1u64].clone())? is .Some(st) {
+                        for i in 0u64..st.len() { sizes.push(st[i].to_u64()) }
+                    }
+                }
+                if sizes.is_empty() {
+                    let s_attr = attr_ints(node, "split")
+                    for i in 0u64..s_attr.len() { sizes.push(s_attr[i].to_u64()) }
+                }
+                if sizes.is_empty() {
+                    let n_out = node.outputs.len()
+                    let base = dim_sz / n_out
+                    let rem = dim_sz % n_out
+                    for i in 0u64..n_out { sizes.push(base + if i < rem { 1u64 } else { 0u64 }) }
+                }
+                let parts = sess.ctx.split_with_sizes(tx, sizes.view_of(), axis.to_i64())?
+                for k in 0u64..parts.len() {
+                    if k < node.outputs.len() && !node.outputs[k].is_empty() {
+                        dev_env.insert(node.outputs[k].clone(), parts[k])
+                        on_dev.insert(node.outputs[k].clone(), true)
+                    }
+                }
+            } else {
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
+                for oi in 0u64..node.outputs.len() {
+                    if !node.outputs[oi].is_empty() { on_dev.insert(node.outputs[oi].clone(), false) }
+                }
+            }
         } else if op == "Resize" {
             let .Some(x_dims) = onnx_sess_dims_any(sess.ctx, prog, inputs, env, sess.static_env, dev_env, on_dev, sess.dev_inits, node.inputs[0u64].clone())? else {
                 fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Resize X" }

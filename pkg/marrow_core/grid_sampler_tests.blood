@@ -1,0 +1,39 @@
+/// GridSample CPU parity against known bilinear, nearest, and padding values.
+namespace marrow_core
+
+fn grid_close(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= 1.0e-4f32
+}
+
+test "grid_sampler_2d bilinear zeros matches the origin sample" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(0u64)
+        try {
+            let x = ctx.from_f32_slice([0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32], [1u64, 1u64, 3u64, 4u64], false)?
+            let g = ctx.from_f32_slice([-1.0f32, -1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.5f32, -0.5f32], [1u64, 1u64, 4u64, 2u64], false)?
+            let y = ctx.to_f32_vec(ctx.grid_sampler_2d(x, g, false)?)?
+            let expected = [0.0f32, 5.5f32, 2.75f32, 3.5f32]
+            assert(y.len() == expected.len())
+            for i in 0u64..expected.len() { assert(grid_close(y[i], expected[i])) }
+        } catch { _ => assert(false) }
+    }
+}
+
+test "grid_sampler_2d bilinear align_corners border and reflection stay in range" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(0u64)
+        try {
+            let x = ctx.from_f32_slice([0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32], [1u64, 1u64, 3u64, 4u64], false)?
+            let g = ctx.from_f32_slice([-1.0f32, -1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.5f32, -0.5f32], [1u64, 1u64, 4u64, 2u64], false)?
+            let border = ctx.to_f32_vec(ctx.grid_sampler_2d_ex(x, g, true, 1i64, 1i64)?)?
+            let expected_border = [0.0f32, 5.5f32, 11.0f32, 4.25f32]
+            for i in 0u64..expected_border.len() { assert(grid_close(border[i], expected_border[i])) }
+            let reflect = ctx.to_f32_vec(ctx.grid_sampler_2d_ex(x, g, false, 2i64, 1i64)?)?
+            let expected_reflect = [0.0f32, 5.5f32, 11.0f32, 3.5f32]
+            for i in 0u64..expected_reflect.len() { assert(grid_close(reflect[i], expected_reflect[i])) }
+            let nearest = ctx.to_f32_vec(ctx.grid_sampler_2d_ex(x, g, false, 0i64, 0i64)?)?
+            let expected_nearest = [0.0f32, 6.0f32, 0.0f32, 2.0f32]
+            for i in 0u64..expected_nearest.len() { assert(grid_close(nearest[i], expected_nearest[i])) }
+        } catch { _ => assert(false) }
+    }
+}

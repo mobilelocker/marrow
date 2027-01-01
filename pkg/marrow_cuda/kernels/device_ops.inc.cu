@@ -1467,3 +1467,85 @@ __global__ void d_ozaki_gemm_nt_f32(
     }
     c[row * n + col] = alpha * marrow_ozaki_dot_combine(hh, hl, ll, sc_a, sc_b);
 }
+
+__device__ __forceinline__ float d_grid_clip(float x, float lo, float hi) {
+    return fminf(hi, fmaxf(lo, x));
+}
+
+__device__ __forceinline__ float d_grid_unnormalize(float coord, uint64_t size, int32_t align_corners) {
+    if (align_corners) return ((coord + 1.0f) * 0.5f) * (float)(size - 1u);
+    return ((coord + 1.0f) * (float)size - 1.0f) * 0.5f;
+}
+
+__device__ __forceinline__ float d_grid_reflect(float coord, uint64_t size, int32_t align_corners) {
+    if (size == 0u) return 0.0f;
+    float lo = align_corners ? 0.0f : -0.5f;
+    float hi = align_corners ? (float)(size - 1u) : ((float)size - 0.5f);
+    float span = hi - lo;
+    float x = coord;
+    if (span > 0.0f) {
+        if (x < lo) {
+            float dist = lo - x;
+            float n = floorf(dist / span);
+            float rem = dist - n * span;
+            x = (((int64_t)n) % 2 == 0) ? (lo + rem) : (hi - rem);
+        } else if (x > hi) {
+            float dist = x - hi;
+            float n = floorf(dist / span);
+            float rem = dist - n * span;
+            x = (((int64_t)n) % 2 == 0) ? (hi - rem) : (lo + rem);
+        }
+    }
+    return d_grid_clip(x, 0.0f, (float)(size - 1u));
+}
+
+__device__ __forceinline__ float d_grid_pad(float coord, uint64_t size, int32_t padding_mode, int32_t align_corners) {
+    if (padding_mode == 1) return d_grid_clip(coord, 0.0f, (float)(size - 1u));
+    if (padding_mode == 2) return d_grid_reflect(coord, size, align_corners);
+    return coord;
+}
+
+__device__ __forceinline__ float d_grid_load(const float* inp, uint64_t base, uint64_t ih, uint64_t iw, int64_t iy, int64_t ix) {
+    if (iy >= 0 && iy < (int64_t)ih && ix >= 0 && ix < (int64_t)iw) {
+        return inp[base + (uint64_t)iy * iw + (uint64_t)ix];
+    }
+    return 0.0f;
+}
+
+__global__ void d_grid_sampler_2d_f32(
+    const float* inp, const float* grid, float* out,
+    uint64_t batch, uint64_t channels, uint64_t ih, uint64_t iw, uint64_t oh, uint64_t ow,
+    int32_t align_corners, int32_t padding_mode, int32_t mode
+) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = batch * channels * oh * ow;
+    if (i >= total) return;
+    uint64_t xp = i % ow;
+    uint64_t tmp = i / ow;
+    uint64_t y = tmp % oh;
+    tmp /= oh;
+    uint64_t c = tmp % channels;
+    uint64_t n = tmp / channels;
+    uint64_t g_base = ((n * oh + y) * ow + xp) * 2u;
+    float ix = d_grid_pad(d_grid_unnormalize(grid[g_base], iw, align_corners), iw, padding_mode, align_corners);
+    float iy = d_grid_pad(d_grid_unnormalize(grid[g_base + 1u], ih, align_corners), ih, padding_mode, align_corners);
+    uint64_t base = (n * channels + c) * ih * iw;
+    if (mode == 0) {
+        int64_t nx = (int64_t)nearbyintf(ix);
+        int64_t ny = (int64_t)nearbyintf(iy);
+        out[i] = d_grid_load(inp, base, ih, iw, ny, nx);
+        return;
+    }
+    int64_t ix_nw = (int64_t)floorf(ix);
+    int64_t iy_nw = (int64_t)floorf(iy);
+    int64_t ix_ne = ix_nw + 1;
+    int64_t iy_sw = iy_nw + 1;
+    float nw_w = ((float)ix_ne - ix) * ((float)iy_sw - iy);
+    float ne_w = (ix - (float)ix_nw) * ((float)iy_sw - iy);
+    float sw_w = ((float)ix_ne - ix) * (iy - (float)iy_nw);
+    float se_w = (ix - (float)ix_nw) * (iy - (float)iy_nw);
+    out[i] = d_grid_load(inp, base, ih, iw, iy_nw, ix_nw) * nw_w
+        + d_grid_load(inp, base, ih, iw, iy_nw, ix_ne) * ne_w
+        + d_grid_load(inp, base, ih, iw, iy_sw, ix_nw) * sw_w
+        + d_grid_load(inp, base, ih, iw, iy_sw, ix_ne) * se_w;
+}

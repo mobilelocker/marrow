@@ -72,6 +72,7 @@ pub const DEV_OP_MOM_GDN_CHUNK_FWD: u16 = 70u16
 pub const DEV_OP_MOM_GDN_CHUNK_BWD: u16 = 71u16
 pub const DEV_OP_SPARSE_GDN_FWD: u16 = 72u16
 pub const DEV_OP_SPARSE_GDN_BWD: u16 = 73u16
+pub const DEV_OP_GRID_SAMPLE_2D: u16 = 74u16
 
 // Unary sub-opcodes (`ints[0]` for `DEV_OP_UNARY` / `DEV_OP_UNARY_BWD`).
 pub const DEV_UNARY_NEG: i64 = 0i64
@@ -1067,6 +1068,29 @@ pub fn Context.dev_pool2d_bwd(mut ctx: Context, dy: Tensor, idx_opt: Option<Tens
         .Err(err) => fail err
     }
     dx
+}
+
+pub fn Context.dev_grid_sampler_2d(
+    mut ctx: Context, input: Tensor, grid: Tensor, align_corners: bool, padding_mode: i64, mode: i64,
+) -> Tensor needs { Backend } fails { MarrowError } {
+    let (iptr, dev, im) = ctx.dev_ptr_contig(input)?
+    let (gptr, gdev, gm) = ctx.dev_ptr_contig(grid)?
+    if gdev != dev {
+        fail MarrowError.DeviceMismatch { expected: dev, got: gdev }
+    }
+    let out_shape = [im.shape[0u64], im.shape[1u64], gm.shape[1u64], gm.shape[2u64], 0u64, 0u64, 0u64, 0u64]
+    let out = ctx.alloc_device_tensor(out_shape, 4u8, im.dtype, dev, false)?
+    let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
+    let ac_i = if align_corners { 1i64 } else { 0i64 }
+    let ints = [
+        im.shape[0u64].to_i64(), im.shape[1u64].to_i64(), im.shape[2u64].to_i64(), im.shape[3u64].to_i64(),
+        gm.shape[1u64].to_i64(), gm.shape[2u64].to_i64(), ac_i, padding_mode, mode,
+    ]
+    match Backend.dev_exec(dev, DEV_OP_GRID_SAMPLE_2D, im.dtype, [iptr, gptr, optr], ints, []) {
+        .Ok(_) => {}
+        .Err(err) => fail err
+    }
+    out
 }
 
 pub fn Context.dev_upsample2d_fwd(mut ctx: Context, x: Tensor, kind: i64, ho: u64, wo: u64, align_corners: bool) -> Tensor needs { Backend } fails { MarrowError } {

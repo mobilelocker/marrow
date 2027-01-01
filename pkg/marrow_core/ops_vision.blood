@@ -955,15 +955,87 @@ pub fn Context.upsample_bilinear2d(mut ctx: Context, x: Tensor, out_h: u64, out_
     ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
 }
 
-pub fn Context.grid_sampler_2d(mut ctx: Context, input: Tensor, grid: Tensor, align_corners: bool) -> Tensor fails { MarrowError } {
+fn grid_round_even(x: f64) -> i64 {
+    let f = std.f64.floor(x)
+    let diff = x - f
+    if diff > 0.5f64 { (f + 1.0f64).to_i64() }
+    else if diff < 0.5f64 { f.to_i64() }
+    else if (f.to_i64() % 2i64) == 0i64 { f.to_i64() }
+    else { (f + 1.0f64).to_i64() }
+}
+
+fn grid_unnormalize(coord: f64, size: u64, align_corners: bool) -> f64 {
+    if align_corners { ((coord + 1.0f64) * 0.5f64) * (size - 1u64).to_f64() }
+    else { ((coord + 1.0f64) * size.to_f64() - 1.0f64) * 0.5f64 }
+}
+
+fn grid_clip(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn grid_reflect(coord: f64, size: u64, align_corners: bool) -> f64 {
+    if size == 0u64 { return 0.0f64 }
+    let lo = if align_corners { 0.0f64 } else { -0.5f64 }
+    let hi = if align_corners { (size - 1u64).to_f64() } else { size.to_f64() - 0.5f64 }
+    let span = hi - lo
+    if span <= 0.0f64 { return grid_clip(coord, 0.0f64, (size - 1u64).to_f64()) }
+    let x = coord
+    if x < lo {
+        let dist = lo - x
+        let n = std.f64.floor(dist / span)
+        let rem = dist - n * span
+        x = if (n.to_i64() % 2i64) == 0i64 { lo + rem } else { hi - rem }
+    } else if x > hi {
+        let dist = x - hi
+        let n = std.f64.floor(dist / span)
+        let rem = dist - n * span
+        x = if (n.to_i64() % 2i64) == 0i64 { hi - rem } else { lo + rem }
+    }
+    grid_clip(x, 0.0f64, (size - 1u64).to_f64())
+}
+
+fn grid_pad_coord(coord: f64, size: u64, padding_mode: i64, align_corners: bool) -> f64 {
+    if padding_mode == 1i64 { grid_clip(coord, 0.0f64, (size - 1u64).to_f64()) }
+    else if padding_mode == 2i64 { grid_reflect(coord, size, align_corners) }
+    else { coord }
+}
+
+fn grid_sample_value(iv: [f32], base: u64, ih: u64, iw: u64, iy: i64, ix: i64, padding_mode: i64) -> f64 {
+    if iy >= 0i64 && iy < ih.to_i64() && ix >= 0i64 && ix < iw.to_i64() {
+        return iv[base + iy.to_u64() * iw + ix.to_u64()].to_f64()
+    }
+    if padding_mode == 0i64 { 0.0f64 } else { 0.0f64 }
+}
+
+/// Bilinear 2D grid sample with zeros padding. `padding_mode` 0 is zeros.
+pub fn Context.grid_sampler_2d(mut ctx: Context, input: Tensor, grid: Tensor, align_corners: bool) -> Tensor needs { Backend } fails { MarrowError } {
+    ctx.grid_sampler_2d_ex(input, grid, align_corners, 0i64, 1i64)?
+}
+
+/// Grid sample with interpolation `mode` (0 nearest, 1 bilinear) and `padding_mode` (0 zeros, 1 border, 2 reflection).
+pub fn Context.grid_sampler_2d_ex(
+    mut ctx: Context, input: Tensor, grid: Tensor, align_corners: bool, padding_mode: i64, mode: i64,
+) -> Tensor needs { Backend } fails { MarrowError } {
     let im = ctx.resolve_meta(input)?
     let gm = ctx.resolve_meta(grid)?
+    if im.rank != 4u8 || gm.rank != 4u8 || gm.shape[3u64] != 2u64 {
+        fail MarrowError.ShapeMismatch { detail: "grid_sampler_2d expects NCHW input and [N,H,W,2] grid" }
+    }
+    if padding_mode < 0i64 || padding_mode > 2i64 || (mode != 0i64 && mode != 1i64) {
+        fail MarrowError.UnsupportedOp { name: "grid_sampler_2d mode or padding" }
+    }
+    if dev_is_gpu(im.device) {
+        return ctx.dev_grid_sampler_2d(input, grid, align_corners, padding_mode, mode)?
+    }
     let batch = im.shape[0u64]
     let channels = im.shape[1u64]
     let ih = im.shape[2u64]
     let iw = im.shape[3u64]
     let oh = gm.shape[1u64]
     let ow = gm.shape[2u64]
+    if gm.shape[0u64] != batch {
+        fail MarrowError.ShapeMismatch { detail: "grid_sampler_2d batch mismatch" }
+    }
     let iv = ctx.to_f32_vec(input)?
     let gv = ctx.to_f32_vec(grid)?
     let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * oh * ow)
@@ -971,34 +1043,32 @@ pub fn Context.grid_sampler_2d(mut ctx: Context, input: Tensor, grid: Tensor, al
         for y in 0u64..oh {
             for xp in 0u64..ow {
                 let g_base = ((n * oh + y) * ow + xp) * 2u64
-                let gx = gv[g_base].to_f64()
-                let gy = gv[g_base + 1u64].to_f64()
-                let ix = if align_corners { ((gx + 1.0f64) * 0.5f64) * (iw - 1u64).to_f64() } else { ((gx + 1.0f64) * iw.to_f64() - 1.0f64) * 0.5f64 }
-                let iy = if align_corners { ((gy + 1.0f64) * 0.5f64) * (ih - 1u64).to_f64() } else { ((gy + 1.0f64) * ih.to_f64() - 1.0f64) * 0.5f64 }
-                let ix_nw = std.f64.floor(ix).to_i64()
-                let iy_nw = std.f64.floor(iy).to_i64()
-                let ix_ne = ix_nw + 1i64
-                let iy_sw = iy_nw + 1i64
-                let nw_w = (ix_ne.to_f64() - ix) * (iy_sw.to_f64() - iy)
-                let ne_w = (ix - ix_nw.to_f64()) * (iy_sw.to_f64() - iy)
-                let sw_w = (ix_ne.to_f64() - ix) * (iy - iy_nw.to_f64())
-                let se_w = (ix - ix_nw.to_f64()) * (iy - iy_nw.to_f64())
-                for c in 0u64..channels {
-                    let base = (n * channels + c) * ih * iw
-                    let acc: f64 = 0.0f64
-                    if iy_nw >= 0i64 && iy_nw < ih.to_i64() && ix_nw >= 0i64 && ix_nw < iw.to_i64() {
-                        acc += iv[base + iy_nw.to_u64() * iw + ix_nw.to_u64()].to_f64() * nw_w
+                let ix = grid_pad_coord(grid_unnormalize(gv[g_base].to_f64(), iw, align_corners), iw, padding_mode, align_corners)
+                let iy = grid_pad_coord(grid_unnormalize(gv[g_base + 1u64].to_f64(), ih, align_corners), ih, padding_mode, align_corners)
+                if mode == 0i64 {
+                    let nx = grid_round_even(ix)
+                    let ny = grid_round_even(iy)
+                    for c in 0u64..channels {
+                        let base = (n * channels + c) * ih * iw
+                        out_data[((n * channels + c) * oh + y) * ow + xp] = grid_sample_value(iv.view_of(), base, ih, iw, ny, nx, padding_mode).to_f32()
                     }
-                    if iy_nw >= 0i64 && iy_nw < ih.to_i64() && ix_ne >= 0i64 && ix_ne < iw.to_i64() {
-                        acc += iv[base + iy_nw.to_u64() * iw + ix_ne.to_u64()].to_f64() * ne_w
+                } else {
+                    let ix_nw = std.f64.floor(ix).to_i64()
+                    let iy_nw = std.f64.floor(iy).to_i64()
+                    let ix_ne = ix_nw + 1i64
+                    let iy_sw = iy_nw + 1i64
+                    let nw_w = (ix_ne.to_f64() - ix) * (iy_sw.to_f64() - iy)
+                    let ne_w = (ix - ix_nw.to_f64()) * (iy_sw.to_f64() - iy)
+                    let sw_w = (ix_ne.to_f64() - ix) * (iy - iy_nw.to_f64())
+                    let se_w = (ix - ix_nw.to_f64()) * (iy - iy_nw.to_f64())
+                    for c in 0u64..channels {
+                        let base = (n * channels + c) * ih * iw
+                        let acc = grid_sample_value(iv.view_of(), base, ih, iw, iy_nw, ix_nw, padding_mode) * nw_w
+                            + grid_sample_value(iv.view_of(), base, ih, iw, iy_nw, ix_ne, padding_mode) * ne_w
+                            + grid_sample_value(iv.view_of(), base, ih, iw, iy_sw, ix_nw, padding_mode) * sw_w
+                            + grid_sample_value(iv.view_of(), base, ih, iw, iy_sw, ix_ne, padding_mode) * se_w
+                        out_data[((n * channels + c) * oh + y) * ow + xp] = acc.to_f32()
                     }
-                    if iy_sw >= 0i64 && iy_sw < ih.to_i64() && ix_nw >= 0i64 && ix_nw < iw.to_i64() {
-                        acc += iv[base + iy_sw.to_u64() * iw + ix_nw.to_u64()].to_f64() * sw_w
-                    }
-                    if iy_sw >= 0i64 && iy_sw < ih.to_i64() && ix_ne >= 0i64 && ix_ne < iw.to_i64() {
-                        acc += iv[base + iy_sw.to_u64() * iw + ix_ne.to_u64()].to_f64() * se_w
-                    }
-                    out_data[((n * channels + c) * oh + y) * ow + xp] = acc.to_f32()
                 }
             }
         }

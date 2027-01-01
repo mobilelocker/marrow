@@ -1,0 +1,38 @@
+/// Heron preprocess, label map, and cluster post-processing checks.
+namespace marrow_vision
+
+test "heron label map covers the 17 docling classes" {
+    assert(heron_label_name(0i64) == "caption")
+    assert(heron_label_name(8i64) == "table")
+    assert(heron_label_name(10i64) == "title")
+    assert(heron_label_name(16i64) == "key_value_region")
+}
+
+test "heron preprocess emits 640 square NCHW and original size" {
+    let rgb = Vec.new<u8>()
+    for _i in 0u64..(4u64 * 4u64 * 3u64) { rgb.push(128u8) }
+    try {
+        let (images, sizes) = heron_preprocess(rgb.view_of(), 4u64, 4u64)?
+        assert(images.dims.len() == 4u64 && images.dims[2] == 640u64 && images.dims[3] == 640u64)
+        assert(images.data.len() == 3u64 * 640u64 * 640u64)
+        assert(sizes.data[0] == 4.0f32 && sizes.data[1] == 4.0f32)
+        assert(images.data[0] > 127.0f32 && images.data[0] < 129.0f32)
+    } catch { _ => assert(false) }
+}
+
+test "heron postprocess remaps title and drops low confidence text" {
+    let dets = Vec.new<HeronDetection>()
+    dets.push(HeronDetection { label_id: 10i64, label: "title", score: 0.90f32, l: 10.0f32, t: 10.0f32, r: 100.0f32, b: 40.0f32 })
+    dets.push(HeronDetection { label_id: 9i64, label: "text", score: 0.20f32, l: 10.0f32, t: 50.0f32, r: 100.0f32, b: 80.0f32 })
+    dets.push(HeronDetection { label_id: 8i64, label: "table", score: 0.80f32, l: 10.0f32, t: 100.0f32, r: 200.0f32, b: 300.0f32 })
+    let clusters = heron_postprocess(dets.view_of(), 400u64, 400u64)
+    let saw_header = false
+    let saw_text = false
+    let saw_table = false
+    for i in 0u64..clusters.len() {
+        if clusters[i].label == "section_header" { saw_header = true }
+        if clusters[i].label == "text" { saw_text = true }
+        if clusters[i].label == "table" { saw_table = true }
+    }
+    assert(saw_header && saw_table && !saw_text)
+}
