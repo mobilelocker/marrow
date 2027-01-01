@@ -1,0 +1,52 @@
+/// CPU checks for ONNX GPU router selection. These do not need a CUDA device.
+namespace marrow_io
+
+test "onnx GPU router keeps matching PP-OCR ops on device" {
+    assert(onnx_gpu_resize_kind("nearest", "asymmetric", "floor") == 0i64)
+    assert(onnx_gpu_resize_kind("linear", "half_pixel", "floor") == 1i64)
+    assert(onnx_gpu_resize_kind("linear", "align_corners", "floor") == 2i64)
+    assert(onnx_gpu_resize_kind("nearest", "half_pixel", "round_prefer_floor") < 0i64)
+    assert(onnx_gpu_hardsigmoid_native(1.0f32 / 6.0f32, 0.5f32))
+    assert(!onnx_gpu_hardsigmoid_native(0.2f32, 0.5f32))
+    assert(onnx_gpu_clip_ok(1u64, 1u64))
+    assert(onnx_gpu_clip_ok(0u64, 0u64))
+    assert(!onnx_gpu_clip_ok(4u64, 1u64))
+    assert(onnx_gpu_pow_ok(4u64, 1u64))
+    assert(onnx_gpu_conv_transpose_ok([0i64, 0i64, 0i64, 0i64]))
+    assert(!onnx_gpu_conv_transpose_ok([1i64, 0i64, 0i64, 0i64]))
+    let window = OnnxWindow { kernel: 2u64, stride: 2i64, dilation: 1i64, before: 0i64, after: 0i64, extent: 2u64 }
+    assert(onnx_gpu_avgpool_ok(window, window, false, false))
+    assert(!onnx_gpu_avgpool_ok(window, window, false, true))
+    let (oh, ow, ok) = onnx_gpu_resize_hw([1u64, 3u64, 8u64, 8u64], [1.0f32, 1.0f32, 2.0f32, 2.0f32], [], []) catch { _ => (0u64, 0u64, false) }
+    assert(ok && oh == 16u64 && ow == 16u64)
+}
+
+test "onnx CPU HardSigmoid Clip Pow BatchNormalization AveragePool still match" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let x = onnx_test_operand("X", [1u64, 1u64, 1u64, 4u64], [-4.0f32, -1.0f32, 1.0f32, 4.0f32])
+            let hs = run_single_node("HardSigmoid", [x.clone()], ["Y"], [])?
+            assert(hs[0].data[0] == 0.0f32 && hs[0].data[3] == 1.0f32)
+            let clip_min = onnx_test_operand("lo", [1u64], [0.0f32])
+            let clip_max = onnx_test_operand("hi", [1u64], [2.0f32])
+            let clipped = run_single_node("Clip", [x, clip_min, clip_max], ["Y"], [])?
+            assert(clipped[0].data[0] == 0.0f32 && clipped[0].data[2] == 1.0f32 && clipped[0].data[3] == 2.0f32)
+            let base = onnx_test_operand("A", [2u64], [2.0f32, 3.0f32])
+            let expn = onnx_test_operand("B", [2u64], [2.0f32, 2.0f32])
+            let pw = run_single_node("Pow", [base, expn], ["Y"], [])?
+            assert(pw[0].data[0] == 4.0f32 && pw[0].data[1] == 9.0f32)
+            let feat = onnx_test_operand("X", [1u64, 1u64, 1u64, 2u64], [1.0f32, 3.0f32])
+            let scale = onnx_test_operand("S", [1u64], [2.0f32])
+            let bias = onnx_test_operand("B", [1u64], [1.0f32])
+            let mean = onnx_test_operand("M", [1u64], [1.0f32])
+            let var_t = onnx_test_operand("V", [1u64], [1.0f32])
+            let bn = run_single_node("BatchNormalization", [feat, scale, bias, mean, var_t], ["Y"], [])?
+            assert(std.f32.abs(bn[0].data[0] - 1.0f32) < 1.0e-4f32)
+            assert(std.f32.abs(bn[0].data[1] - 5.0f32) < 1.0e-4f32)
+            let pool_x = onnx_test_operand("X", [1u64, 1u64, 2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+            let pool_attrs = [make_attr_ints("kernel_shape", [2i64, 2i64])]
+            let pooled = run_single_node("AveragePool", [pool_x], ["Y"], pool_attrs)?
+            assert(pooled[0].data.len() == 1u64 && std.f32.abs(pooled[0].data[0] - 2.5f32) < 1.0e-5f32)
+        } catch { _ => assert(false) }
+    }
+}

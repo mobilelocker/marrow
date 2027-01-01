@@ -1,0 +1,157 @@
+/// GPU routing helpers for ONNX ops that already have Context device kernels.
+namespace marrow_io
+
+/// True when the CUDA HardSigmoid kernel matches the ONNX attributes.
+/// The kernel is fixed at alpha 1/6 and beta 1/2. Other slopes stay eligible
+/// because the router builds them from scale, bias and clamp.
+pub fn onnx_gpu_hardsigmoid_native(alpha: f32, beta: f32) -> bool {
+    std.f32.abs(alpha - (1.0f32 / 6.0f32)) < 1.0e-6f32 && std.f32.abs(beta - 0.5f32) < 1.0e-6f32
+}
+
+/// Resize stays on device only when the CUDA upsample coordinates match ONNX.
+/// Return 0 for nearest, 1 for bilinear half-pixel, 2 for bilinear align-corners,
+/// and -1 when the CPU sampler must run.
+pub fn onnx_gpu_resize_kind(mode: str, transform: str, nearest: str) -> i64 {
+    if mode == "nearest" && transform == "asymmetric" && (nearest == "floor" || nearest.is_empty()) {
+        return 0i64
+    }
+    if mode == "linear" && (transform == "half_pixel" || transform == "pytorch_half_pixel") {
+        return 1i64
+    }
+    if mode == "linear" && transform == "align_corners" {
+        return 2i64
+    }
+    -1i64
+}
+
+/// AveragePool can use the CUDA pool kernel when dilation is 1, pads are
+/// symmetric, ceil mode is off, and padded cells are excluded from the count.
+pub fn onnx_gpu_avgpool_ok(h: OnnxWindow, w: OnnxWindow, ceil_mode: bool, count_include_pad: bool) -> bool {
+    h.dilation == 1i64 && w.dilation == 1i64 && h.before == h.after && w.before == w.after && !ceil_mode && !count_include_pad
+}
+
+pub fn onnx_gpu_conv_transpose_ok(pads: [i64]) -> bool {
+    if pads.len() == 0u64 { return true }
+    pads.len() == 4u64 && pads[0] == pads[2] && pads[1] == pads[3]
+}
+
+/// Clip stays on device when each bound is absent or a scalar.
+pub fn onnx_gpu_clip_ok(min_len: u64, max_len: u64) -> bool {
+    (min_len == 0u64 || min_len == 1u64) && (max_len == 0u64 || max_len == 1u64)
+}
+
+pub fn onnx_gpu_pow_ok(base_rank: u64, exp_rank: u64) -> bool {
+    base_rank <= 8u64 && exp_rank <= 8u64
+}
+
+fn onnx_gpu_hardswish(mut ctx: marrow_core.Context, x: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ctx.hardswish(x)?
+}
+
+fn onnx_gpu_hardsigmoid(mut ctx: marrow_core.Context, x: marrow_core.Tensor, alpha: f32, beta: f32) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if onnx_gpu_hardsigmoid_native(alpha, beta) {
+        return ctx.hardsigmoid(x)?
+    }
+    let scaled = ctx.mul_scalar(x, alpha)?
+    let shifted = ctx.add_scalar(scaled, beta)?
+    ctx.clamp(shifted, 0.0f32, 1.0f32)?
+}
+
+fn onnx_gpu_clip(mut ctx: marrow_core.Context, x: marrow_core.Tensor, lo: f32, hi: f32) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ctx.clamp(x, lo, hi)?
+}
+
+fn onnx_gpu_pow(mut ctx: marrow_core.Context, a: marrow_core.Tensor, b: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ctx.pow_tensor(a, b)?
+}
+
+fn onnx_gpu_batch_norm(
+    mut ctx: marrow_core.Context,
+    x: marrow_core.Tensor,
+    scale: marrow_core.Tensor,
+    bias: marrow_core.Tensor,
+    mean: marrow_core.Tensor,
+    variance: marrow_core.Tensor,
+    eps: f32,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let (y, _mean, _var) = ctx.native_batch_norm(x, .Some(scale), .Some(bias), .Some(mean), .Some(variance), false, eps)?
+    y
+}
+
+fn onnx_gpu_avg_pool(
+    mut ctx: marrow_core.Context,
+    x: marrow_core.Tensor,
+    h: OnnxWindow,
+    w: OnnxWindow,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ctx.avg_pool2d(x, h.kernel, w.kernel, h.stride.to_u64(), w.stride.to_u64(), h.before.to_u64(), w.before.to_u64())?
+}
+
+fn onnx_gpu_resize(
+    mut ctx: marrow_core.Context,
+    x: marrow_core.Tensor,
+    out_h: u64,
+    out_w: u64,
+    kind: i64,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if kind == 0i64 { return ctx.upsample_nearest2d(x, out_h, out_w)? }
+    ctx.upsample_bilinear2d(x, out_h, out_w, kind == 2i64)?
+}
+
+fn onnx_gpu_conv_transpose(
+    mut ctx: marrow_core.Context,
+    x: marrow_core.Tensor,
+    w: marrow_core.Tensor,
+    bias: Option<marrow_core.Tensor>,
+    strides: [i64],
+    pads: [i64],
+    dilations: [i64],
+    output_padding: [i64],
+    groups: i64,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let padding = Vec.new<i64>()
+    if pads.len() == 4u64 {
+        padding.push(pads[0])
+        padding.push(pads[1])
+    }
+    ctx.convolution(x, w, bias, strides, padding.view_of(), dilations, true, output_padding, groups)?
+}
+
+/// Resolve Resize output height and width. Batch and channel scales must stay 1.
+fn onnx_gpu_resize_hw(
+    in_dims: [u64],
+    scales: [f32],
+    sizes: [i64],
+    axes: [i64],
+) -> (u64, u64, bool) fails { marrow_core.MarrowError } {
+    if in_dims.len() != 4u64 { return (0u64, 0u64, false) }
+    let use_axes = Vec.new<i64>()
+    if axes.len() == 0u64 {
+        for i in 0u64..4u64 { use_axes.push(i.to_i64()) }
+    } else {
+        for i in 0u64..axes.len() { use_axes.push(axes[i]) }
+    }
+    if scales.len() == 0u64 && sizes.len() == 0u64 { return (0u64, 0u64, false) }
+    if scales.len() != 0u64 && sizes.len() != 0u64 { return (0u64, 0u64, false) }
+    let n = if scales.len() != 0u64 { scales.len() } else { sizes.len() }
+    if n != use_axes.len() { return (0u64, 0u64, false) }
+    let out_h = in_dims[2]
+    let out_w = in_dims[3]
+    for j in 0u64..use_axes.len() {
+        let axis = onnx_axis(use_axes[j], 4u64)?
+        let src = in_dims[axis]
+        if src == 0u64 { return (0u64, 0u64, false) }
+        let length = if sizes.len() != 0u64 {
+            if sizes[j] < 1i64 { return (0u64, 0u64, false) }
+            sizes[j].to_u64()
+        } else {
+            let scaled = std.f64.floor(src.to_f64() * scales[j].to_f64()).to_u64()
+            if scaled < 1u64 { return (0u64, 0u64, false) }
+            scaled
+        }
+        if axis < 2u64 && length != src { return (0u64, 0u64, false) }
+        if axis == 2u64 { out_h = length }
+        if axis == 3u64 { out_w = length }
+    }
+    (out_h, out_w, true)
+}
