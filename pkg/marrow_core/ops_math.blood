@@ -740,37 +740,11 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
                             for bi in 0u64..n {
                                 let xb = x_off + bi * c_in * hw_in
                                 let ob = bi * c_out * hw_out
-                                let col_row: u64 = 0u64
-                                for ic in 0u64..c_in {
-                                    let x_c_base = xb + ic * hw_in
-                                    for ky in 0u64..kh {
-                                        let ky_off = ky.to_i64() * dil_h - pad_h
-                                        for kx in 0u64..kw {
-                                            let kx_off = kx.to_i64() * dil_w - pad_w
-                                            let dst_base = col_row * hw_out
-                                            for oh in 0u64..h_out {
-                                                let ih = oh.to_i64() * stride_h + ky_off
-                                                let out_h_base = dst_base + oh * w_out
-                                                if ih >= 0i64 && ih < h_in.to_i64() {
-                                                    let ih_base = x_c_base + ih.to_u64() * w_in
-                                                    for ow in 0u64..w_out {
-                                                        let iw = ow.to_i64() * stride_w + kx_off
-                                                        ctx.conv_cols[out_h_base + ow] = if iw >= 0i64 && iw < w_in.to_i64() {
-                                                            x_data[ih_base + iw.to_u64()]
-                                                        } else {
-                                                            0.0f32
-                                                        }
-                                                    }
-                                                } else {
-                                                    for ow in 0u64..w_out {
-                                                        ctx.conv_cols[out_h_base + ow] = 0.0f32
-                                                    }
-                                                }
-                                            }
-                                            col_row += 1u64
-                                        }
-                                    }
-                                }
+                                Backend.im2col_f32(
+                                    x_data[xb..(xb + c_in * hw_in)], mut ctx.conv_cols[0u64..need],
+                                    c_in, h_in, w_in, h_out, w_out, kh, kw,
+                                    stride_h, stride_w, pad_h, pad_w, dil_h, dil_w,
+                                )
                                 Backend.gemm_f32(
                                     false, false,
                                     c_out, hw_out, k_dim,

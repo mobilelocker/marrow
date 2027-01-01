@@ -170,6 +170,26 @@ test "CpuMt GEMM matches CpuSimd on a conv-sized product" {
     }
 }
 
+test "CpuMt large binary and unary match the serial kernels" {
+    let n = 70000u64
+    let a = mt_fill(n, 0.01f32)
+    let b = mt_fill(n, 0.02f32)
+    let serial = Vec.filled<f32>(n, 0.0f32)
+    let parallel = Vec.filled<f32>(n, 0.0f32)
+    let act_s = Vec.filled<f32>(n, 0.0f32)
+    let act_p = Vec.filled<f32>(n, 0.0f32)
+    marrow_core.cpu_binary_f32(2u8, a.view_of(), b.view_of(), mut serial.view_of_mut())
+    marrow_core.cpu_unary_f32(4u8, 0.2f32, 0.5f32, a.view_of(), mut act_s.view_of_mut())
+    provide { std.tasks.PoolTasks, CpuMt } {
+        marrow_core.Backend.binary_f32(2u8, a.view_of(), b.view_of(), mut parallel.view_of_mut())
+        marrow_core.Backend.unary_f32(4u8, 0.2f32, 0.5f32, a.view_of(), mut act_p.view_of_mut())
+    }
+    for i in 0u64..n {
+        assert(parallel[i] == serial[i])
+        assert(act_p[i] == act_s[i])
+    }
+}
+
 test "wide softmax preserves small tail probabilities in parallel rows" {
     let width = 32000u64
     let data = Vec.with_capacity<f32>(4u64 * width)

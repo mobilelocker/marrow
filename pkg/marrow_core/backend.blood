@@ -31,6 +31,13 @@ pub service Backend {
     fn gemm_f32(trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64, alpha: f32, a: [f32], lda: u64, b: [f32], ldb: u64, beta: f32, mut c: [f32], ldc: u64);
     fn sdpa_f32(q: [f32], k: [f32], v: [f32], heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64, is_causal: bool, scale: f32, mut out: [f32]);
     fn conv2d_f32(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]);
+    fn copy_f32(src: [f32], mut dst: [f32]);
+    fn binary_f32(kind: u8, lhs: [f32], rhs: [f32], mut out: [f32]);
+    fn channel_f32(kind: u8, input: [f32], channel: [f32], mut out: [f32], batch: u64, channels: u64, hw: u64);
+    fn unary_f32(kind: u8, alpha: f32, beta: f32, input: [f32], mut out: [f32]);
+    fn batchnorm_f32(input: [f32], scale: [f32], bias: [f32], mean: [f32], variance: [f32], eps: f32, batch: u64, channels: u64, hw: u64, mut out: [f32]);
+    fn im2col_f32(input: [f32], mut cols: [f32], c_in: u64, h_in: u64, w_in: u64, h_out: u64, w_out: u64, kh: u64, kw: u64, stride_h: i64, stride_w: i64, pad_h: i64, pad_w: i64, dil_h: i64, dil_w: i64);
+    fn resize_nchw_f32(input: [f32], mut out: [f32], planes: u64, in_h: u64, in_w: u64, out_h: u64, out_w: u64, y_lo: [i64], y_hi: [i64], y_w: [f32], x_lo: [i64], x_hi: [i64], x_w: [f32]);
     fn dev_alloc(device: Device, byte_len: u64) -> Result<u64, MarrowError>;
     fn dev_free(device: Device, ptr_raw: u64, byte_len: u64);
     fn dev_transfer(device: Device, kind: u8, dst_ptr: u64, src_ptr: u64, host_in: [u8], mut host_out: [u8], byte_len: u64) -> Result<(), MarrowError>;
@@ -746,6 +753,28 @@ pub layer Backend.CpuSimd: Backend {
                 }
             }
         }
+    }
+
+    fn copy_f32(src: [f32], mut dst: [f32]) {
+        cpu_copy_f32(src, mut dst)
+    }
+    fn binary_f32(kind: u8, lhs: [f32], rhs: [f32], mut out: [f32]) {
+        cpu_binary_f32(kind, lhs, rhs, mut out)
+    }
+    fn channel_f32(kind: u8, input: [f32], channel: [f32], mut out: [f32], batch: u64, channels: u64, hw: u64) {
+        cpu_channel_f32(kind, input, channel, mut out, batch, channels, hw)
+    }
+    fn unary_f32(kind: u8, alpha: f32, beta: f32, input: [f32], mut out: [f32]) {
+        cpu_unary_f32(kind, alpha, beta, input, mut out)
+    }
+    fn batchnorm_f32(input: [f32], scale: [f32], bias: [f32], mean: [f32], variance: [f32], eps: f32, batch: u64, channels: u64, hw: u64, mut out: [f32]) {
+        cpu_batchnorm_f32(input, scale, bias, mean, variance, eps, batch, channels, hw, mut out)
+    }
+    fn im2col_f32(input: [f32], mut cols: [f32], c_in: u64, h_in: u64, w_in: u64, h_out: u64, w_out: u64, kh: u64, kw: u64, stride_h: i64, stride_w: i64, pad_h: i64, pad_w: i64, dil_h: i64, dil_w: i64) {
+        cpu_im2col_f32(input, mut cols, c_in, h_in, w_in, h_out, w_out, kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, 0u64, c_in * kh * kw)
+    }
+    fn resize_nchw_f32(input: [f32], mut out: [f32], planes: u64, in_h: u64, in_w: u64, out_h: u64, out_w: u64, y_lo: [i64], y_hi: [i64], y_w: [f32], x_lo: [i64], x_hi: [i64], x_w: [f32]) {
+        cpu_resize_nchw_f32(input, mut out, planes, in_h, in_w, out_h, out_w, y_lo, y_hi, y_w, x_lo, x_hi, x_w, 0u64, planes)
     }
 
     fn dev_alloc(device: Device, _byte_len: u64) -> Result<u64, MarrowError> {
