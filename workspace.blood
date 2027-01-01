@@ -18,6 +18,7 @@ Workspace {
         "pkg/marrow_cpu_mt",
         "pkg/marrow_py",
         "tools/marrow_bench",
+        "tools/ppocr_cpu_bench",
         "tools/marrow_run",
         "tools/marrow_serve",
         "tools/marrow_hub",

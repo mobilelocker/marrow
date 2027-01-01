@@ -1,0 +1,122 @@
+/// Time a synthetic PP-OCRv4-sized detection graph on the CPU ONNX path.
+namespace ppocr_cpu_bench
+
+fn fill_tensor(name: str, dims: [u64], seed: u64) -> marrow_io.OnnxTensor {
+    let n = 1u64
+    for i in 0u64..dims.len() { n = n * dims[i] }
+    let data = Vec.with_capacity<f32>(n)
+    for i in 0u64..n {
+        data.push((((i + seed) % 17u64).to_f32() - 8.0f32) * 0.05f32)
+    }
+    let shape = Vec.with_capacity<u64>(dims.len())
+    for i in 0u64..dims.len() { shape.push(dims[i]) }
+    marrow_io.OnnxTensor { name: name.clone(), dims: move shape, data: move data }
+}
+
+fn add_node(mut nodes: Vec<marrow_io.OnnxNode>, op: str, inputs: [str], output: str, attrs: [marrow_io.OnnxAttr]) {
+    let ins = Vec.new<str>()
+    for i in 0u64..inputs.len() { ins.push(inputs[i].clone()) }
+    let outs = Vec.new<str>()
+    outs.push(output.clone())
+    let av = Vec.new<marrow_io.OnnxAttr>()
+    for i in 0u64..attrs.len() {
+        let ai = attrs[i]
+        let iv = Vec.new<i64>()
+        for j in 0u64..ai.ints.len() { iv.push(ai.ints[j]) }
+        av.push(marrow_io.OnnxAttr { name: ai.name.clone(), s_val: ai.s_val.clone(), i_val: ai.i_val, f_val: ai.f_val, ints: move iv, has_i: ai.has_i, has_f: ai.has_f })
+    }
+    nodes.push(marrow_io.OnnxNode { op_type: op.clone(), inputs: move ins, outputs: move outs, attrs: move av })
+}
+
+fn conv_attrs(stride: i64, pad: i64, group: i64) -> Vec<marrow_io.OnnxAttr> {
+    let attrs = Vec.new<marrow_io.OnnxAttr>()
+    attrs.push(marrow_io.OnnxAttr { name: "strides", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: [stride, stride], has_i: false, has_f: false })
+    attrs.push(marrow_io.OnnxAttr { name: "pads", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: [pad, pad, pad, pad], has_i: false, has_f: false })
+    attrs.push(marrow_io.OnnxAttr { name: "group", s_val: "", i_val: group, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: true, has_f: false })
+    attrs
+}
+
+fn build_graph() -> (marrow_io.OnnxProgram, marrow_io.OnnxTensor) {
+    let nodes = Vec.new<marrow_io.OnnxNode>()
+    let inits = Map.new<str, marrow_io.OnnxTensor>()
+    // 1888x736 page, then a stride-2 stem so later maps stay close to PP-OCR detection sizes.
+    inits.insert("stem_w", fill_tensor("stem_w", [8u64, 3u64, 3u64, 3u64], 1u64))
+    add_node(mut nodes, "Conv", ["x", "stem_w"], "stem", conv_attrs(2i64, 1i64, 1i64).view_of())
+    let prev = "stem"
+    let channels = 8u64
+    let convs = 1u64
+    let muls = 0u64
+    let adds = 0u64
+    // 30 residual blocks: depthwise 3x3, pointwise 1x1, channel Mul, residual Add.
+    for b in 0u64..30u64 {
+        let dw = "dw_w_${b}"
+        let pw = "pw_w_${b}"
+        let scale = "scale_${b}"
+        let dw_o = "dw_${b}"
+        let pw_o = "pw_${b}"
+        let mul_o = "mul_${b}"
+        let add_o = "add_${b}"
+        inits.insert(dw.clone(), fill_tensor(dw.clone(), [channels, 1u64, 3u64, 3u64], b + 2u64))
+        inits.insert(pw.clone(), fill_tensor(pw.clone(), [channels, channels, 1u64, 1u64], b + 3u64))
+        inits.insert(scale.clone(), fill_tensor(scale.clone(), [1u64, channels, 1u64, 1u64], b + 4u64))
+        add_node(mut nodes, "Conv", [prev.clone(), dw.clone()], dw_o.clone(), conv_attrs(1i64, 1i64, channels.to_i64()).view_of())
+        add_node(mut nodes, "Conv", [dw_o, pw.clone()], pw_o.clone(), conv_attrs(1i64, 0i64, 1i64).view_of())
+        add_node(mut nodes, "Mul", [pw_o, scale.clone()], mul_o.clone(), [])
+        add_node(mut nodes, "Add", [mul_o, prev.clone()], add_o.clone(), [])
+        prev = add_o
+        convs += 2u64
+        muls += 1u64
+        adds += 1u64
+    }
+    // Extra Mul/Add pairs bring the synthetic graph near the profiled node counts.
+    for k in 0u64..56u64 {
+        let scale = "extra_s_${k}"
+        let mul_o = "extra_mul_${k}"
+        let add_o = "extra_add_${k}"
+        inits.insert(scale.clone(), fill_tensor(scale.clone(), [1u64, channels, 1u64, 1u64], k + 40u64))
+        add_node(mut nodes, "Mul", [prev.clone(), scale.clone()], mul_o.clone(), [])
+        add_node(mut nodes, "Add", [mul_o, prev.clone()], add_o.clone(), [])
+        prev = add_o
+        muls += 1u64
+        adds += 1u64
+    }
+    inits.insert("up1_w", fill_tensor("up1_w", [channels, 8u64, 2u64, 2u64], 90u64))
+    inits.insert("up2_w", fill_tensor("up2_w", [8u64, 1u64, 2u64, 2u64], 91u64))
+    let up_attrs = Vec.new<marrow_io.OnnxAttr>()
+    up_attrs.push(marrow_io.OnnxAttr { name: "strides", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: [2i64, 2i64], has_i: false, has_f: false })
+    up_attrs.push(marrow_io.OnnxAttr { name: "pads", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: [0i64, 0i64, 0i64, 0i64], has_i: false, has_f: false })
+    add_node(mut nodes, "ConvTranspose", [prev.clone(), "up1_w"], "up1", up_attrs.view_of())
+    add_node(mut nodes, "ConvTranspose", ["up1", "up2_w"], "prob", up_attrs.view_of())
+    let prog = marrow_io.OnnxProgram {
+        ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["prob"],
+        initializers: move inits, i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
+    }
+    let input = fill_tensor("x", [1u64, 3u64, 736u64, 1888u64], 7u64)
+    let _counts = (convs, muls, adds)
+    (move prog, move input)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { marrow_core.Backend.CpuSimd } {
+        let (prog, input) = build_graph()
+        let t0 = std.perf.now_ns()
+        let outs = marrow_io.run_onnx_f32(prog, [input]) catch {
+            _ => {
+                std.sys.Stdio.write_out("ppocr_cpu_bench failed\n") catch { _ => {} }
+                return 1u8
+            }
+        }
+        let t1 = std.perf.now_ns()
+        let ms = (t1 - t0).to_f64() / 1000000.0f64
+        let checksum = 0.0f64
+        if outs.len() > 0u64 {
+            for i in 0u64..outs[0].data.len() { checksum += outs[0].data[i].to_f64() }
+        }
+        let ms_text = ""
+        let sum_text = ""
+        std.text.push_f64(mut ms_text, ms, 3u8)
+        std.text.push_f64(mut sum_text, checksum, 4u8)
+        std.sys.Stdio.write_out("ppocr_cpu_bench ms=${ms_text} checksum=${sum_text}\n") catch { _ => {} }
+    }
+    0u8
+}
