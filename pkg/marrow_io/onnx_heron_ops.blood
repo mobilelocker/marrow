@@ -128,7 +128,7 @@ fn onnx_unary_map(x: view OnnxTensor, op: str, name: str) -> OnnxTensor {
     OnnxTensor { name: name.clone(), dims: move dims, data: move data, integral: integral }
 }
 
-fn onnx_logic_and(a: view OnnxTensor, b: view OnnxTensor, name: str) -> OnnxTensor fails { marrow_core.MarrowError } {
+fn onnx_logic_and(a: view OnnxTensor, b: view OnnxTensor, name: str) -> OnnxTensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let y = onnx_compute_broadcast_f32(a, b, "Mul")?
     let data = Vec.with_capacity<f32>(y.data.len())
     for i in 0u64..y.data.len() { data.push(if y.data[i] != 0.0f32 { 1.0f32 } else { 0.0f32 }) }

@@ -1594,7 +1594,7 @@ fn onnx_eval_node_ext(
     false
 }
 
-fn onnx_integer_div(a: view OnnxTensor, b: view OnnxTensor) -> OnnxTensor fails { marrow_core.MarrowError } {
+fn onnx_integer_div(a: view OnnxTensor, b: view OnnxTensor) -> OnnxTensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let y = onnx_compute_broadcast_f32(a, b, "Div")?
     let data = Vec.with_capacity<f32>(y.data.len())
     for i in 0u64..y.data.len() {
