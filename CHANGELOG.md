@@ -4,6 +4,7 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+- Run CPU `ConvTranspose` with packed GEMM and a column scatter, using `f32x8` on the packed path. Stride, symmetric pad, dilation, output padding, groups and bias stay supported.
 - Run depthwise convolution with `f32x8` across each output row, and run other grouped convolutions with im2col plus GEMM. Reuse one column buffer on the `Context`.
 - Vectorize ONNX `Add`, `Sub`, `Mul` and `Div` with `f32x8` when the operands have the same shape, and when the right operand is a scalar or an NCHW channel vector.
 - Export CUDA free and total bytes, the driver version, and the training allocator peak so hosts can read those numbers without `nvidia-smi`.
