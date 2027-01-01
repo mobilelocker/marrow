@@ -329,22 +329,73 @@ pub fn Context.convolution(
                 }
             }
         }
-        for n in 0u64..batch {
-            for ic in 0u64..c_in {
-                let g = ic / c_in_g
-                for iy in 0u64..ih {
-                    for ix in 0u64..iw {
-                        let xv = iv[((n * c_in + ic) * ih + iy) * iw + ix]
-                        for oc_l in 0u64..c_out_g {
-                            let oc = g * c_out_g + oc_l
-                            for ky in 0u64..kh {
-                                for kx in 0u64..kw {
-                                    let oy_i = (iy * sh + ky * dh).to_i64() - ph.to_i64()
-                                    let ox_i = (ix * sw + kx * dw).to_i64() - pw.to_i64()
-                                    if oy_i >= 0i64 && ox_i >= 0i64 && oy_i.to_u64() < oh && ox_i.to_u64() < ow {
-                                        let dst = ((n * c_out + oc) * oh + oy_i.to_u64()) * ow + ox_i.to_u64()
-                                        let wi = ((ic * c_out_g + oc_l) * kh + ky) * kw + kx
-                                        out_data[dst] = out_data[dst] + xv * wv[wi]
+        let hw_in = ih * iw
+        let col_rows = c_out_g * kh * kw
+        let col_len = col_rows * hw_in
+        if ctx.conv_cols.len() < col_len {
+            ctx.conv_cols = Vec.with_capacity<f32>(col_len)
+            for _i in 0u64..col_len { ctx.conv_cols.push(0.0f32) }
+        }
+        let packed = Vec.with_capacity<f32>(col_rows * c_in_g)
+        for _i in 0u64..(col_rows * c_in_g) { packed.push(0.0f32) }
+        for g in 0u64..g_u {
+            for ic_l in 0u64..c_in_g {
+                let ic = g * c_in_g + ic_l
+                for oc_l in 0u64..c_out_g {
+                    for ky in 0u64..kh {
+                        for kx in 0u64..kw {
+                            let row = (oc_l * kh + ky) * kw + kx
+                            let wi = ((ic * c_out_g + oc_l) * kh + ky) * kw + kx
+                            packed[row * c_in_g + ic_l] = wv[wi]
+                        }
+                    }
+                }
+            }
+            for n in 0u64..batch {
+                let x_off = (n * c_in + g * c_in_g) * hw_in
+                Backend.gemm_f32(
+                    false, false,
+                    col_rows, hw_in, c_in_g,
+                    1.0f32, packed.view_of(), c_in_g,
+                    iv[x_off..(x_off + c_in_g * hw_in)], hw_in,
+                    0.0f32, mut ctx.conv_cols[0u64..col_len], hw_in,
+                )
+                for oc_l in 0u64..c_out_g {
+                    let oc = g * c_out_g + oc_l
+                    for ky in 0u64..kh {
+                        for kx in 0u64..kw {
+                            let row = (oc_l * kh + ky) * kw + kx
+                            let col_base = row * hw_in
+                            for iy in 0u64..ih {
+                                let oy_i = (iy * sh + ky * dh).to_i64() - ph.to_i64()
+                                if oy_i < 0i64 || oy_i.to_u64() >= oh { continue }
+                                let out_row = ((n * c_out + oc) * oh + oy_i.to_u64()) * ow
+                                let in_row = col_base + iy * iw
+                                if sw == 1u64 && dw == 1u64 {
+                                    let ox0 = kx.to_i64() - pw.to_i64()
+                                    let ix_start: u64 = if ox0 < 0i64 { (0i64 - ox0).to_u64() } else { 0u64 }
+                                    let max_ix_i = ow.to_i64() - ox0
+                                    let ix_end: u64 = if max_ix_i <= 0i64 { 0u64 } else if max_ix_i.to_u64() < iw { max_ix_i.to_u64() } else { iw }
+                                    let ix = ix_start
+                                    while ix + 8u64 <= ix_end {
+                                        let ox = (ix.to_i64() + ox0).to_u64()
+                                        let cv = std.simd.f32x8.load_slice(ctx.conv_cols, in_row + ix)
+                                        let ov = std.simd.f32x8.load_slice(out_data, out_row + ox)
+                                        std.simd.f32x8.store_slice(std.simd.f32x8.add(ov, cv), mut out_data, out_row + ox)
+                                        ix += 8u64
+                                    }
+                                    while ix < ix_end {
+                                        let ox = (ix.to_i64() + ox0).to_u64()
+                                        out_data[out_row + ox] = out_data[out_row + ox] + ctx.conv_cols[in_row + ix]
+                                        ix += 1u64
+                                    }
+                                } else {
+                                    for ix in 0u64..iw {
+                                        let ox_i = (ix * sw + kx * dw).to_i64() - pw.to_i64()
+                                        if ox_i >= 0i64 && ox_i.to_u64() < ow {
+                                            let dst = out_row + ox_i.to_u64()
+                                            out_data[dst] = out_data[dst] + ctx.conv_cols[in_row + ix]
+                                        }
                                     }
                                 }
                             }
