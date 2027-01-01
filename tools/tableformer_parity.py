@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -12,9 +13,11 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = Path("/tmp/tf-run/tableformer_run")
-WEIGHTS = Path("/tmp/tf-weights/tableformer_accurate.safetensors")
-OUT = Path("/tmp/tf-parity")
+WEIGHTS_DIR = Path(os.environ.get("TABLEFORMER_DIR", "/tmp/tf-weights"))
+BIN = Path(os.environ.get("TABLEFORMER_RUN", "/tmp/tf-run/tableformer_run"))
+WEIGHTS = Path(os.environ.get("TABLEFORMER_WEIGHTS", str(WEIGHTS_DIR / "tableformer_accurate.safetensors")))
+CONFIG = Path(os.environ.get("TABLEFORMER_CONFIG", str(WEIGHTS_DIR / "tm_config.json")))
+OUT = Path(os.environ.get("TABLEFORMER_PARITY_DIR", "/tmp/tf-parity"))
 
 
 def make_table(kind: str, idx: int) -> tuple[Image.Image, list[dict], list[float]]:
@@ -80,8 +83,8 @@ def main() -> int:
     import docling_ibm_models.tableformer.common as c
 
     OUT.mkdir(parents=True, exist_ok=True)
-    cfg = c.read_config("/tmp/tf-weights/tm_config.json")
-    cfg["model"]["save_dir"] = "/tmp/tf-weights"
+    cfg = c.read_config(str(CONFIG))
+    cfg["model"]["save_dir"] = str(WEIGHTS_DIR)
     predictor = TFPredictor(cfg, "cpu", 4)
     kinds = ["ruled", "unruled", "merged", "header", "numbers", "slide"]
     rows = []

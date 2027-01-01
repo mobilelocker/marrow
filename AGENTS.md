@@ -18,3 +18,9 @@
 - Never use em dashes, en dashes, or semicolons in prose or docs.
 - Keep cross-session handoff notes outside this repository.
 - Ask An before creating a GitHub remote, pushing publicly, or spending cloud compute.
+
+## Cloud Agent environment
+
+- This fork ships a prebuilt image from `.cursor/environment.json`. Run `make env-check` to print tool versions and verify cached weight checksums.
+- Python oracles stay in `/opt/marrow/oracle-venv`. Use `MARROW_ORACLE_PYTHON`. Do not put that venv on the runtime PATH.
+- Cached weights live under `MARROW_MODEL_CACHE`. Heron, TableFormer, PP-OCR, and MiniLM paths are exported as `HERON_PT`, `HERON_ONNX`, `TABLEFORMER_WEIGHTS`, `TABLEFORMER_CONFIG`, `PPOCR_DET`, `PPOCR_CLS`, `PPOCR_REC`, `PPOCR_DICT`, and `MINILM_MODEL`.
