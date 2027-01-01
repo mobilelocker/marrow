@@ -3,9 +3,10 @@ Package {
     name: "ppocr_cpu_bench"
     version: "0.3.10"
     entry: "ppocr_cpu_bench.main"
-    caps: [.Stdio]
+    caps: [.Stdio, .Env, .Scheduler]
     deps: [
         Dep { name: "marrow_core" }
         Dep { name: "marrow_io" }
+        Dep { name: "marrow_cpu_mt", caps: [.Scheduler] }
     ]
 }

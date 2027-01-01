@@ -96,27 +96,37 @@ fn build_graph() -> (marrow_io.OnnxProgram, marrow_io.OnnxTensor) {
     (move prog, move input)
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    provide { marrow_core.Backend.CpuSimd } {
-        let (prog, input) = build_graph()
-        let t0 = std.perf.now_ns()
-        let outs = marrow_io.run_onnx_f32(prog, [input]) catch {
-            _ => {
-                std.sys.Stdio.write_out("ppocr_cpu_bench failed\n") catch { _ => {} }
-                return 1u8
-            }
+fn run_bench() -> u8 needs { std.sys.Stdio, marrow_core.Backend } {
+    let (prog, input) = build_graph()
+    let t0 = std.perf.now_ns()
+    let outs = marrow_io.run_onnx_f32(prog, [input]) catch {
+        _ => {
+            std.sys.Stdio.write_out("ppocr_cpu_bench failed\n") catch { _ => {} }
+            return 1u8
         }
-        let t1 = std.perf.now_ns()
-        let ms = (t1 - t0).to_f64() / 1000000.0f64
-        let checksum = 0.0f64
-        if outs.len() > 0u64 {
-            for i in 0u64..outs[0].data.len() { checksum += outs[0].data[i].to_f64() }
-        }
-        let ms_text = ""
-        let sum_text = ""
-        std.text.push_f64(mut ms_text, ms, 3u8)
-        std.text.push_f64(mut sum_text, checksum, 4u8)
-        std.sys.Stdio.write_out("ppocr_cpu_bench ms=${ms_text} checksum=${sum_text}\n") catch { _ => {} }
     }
+    let t1 = std.perf.now_ns()
+    let ms = (t1 - t0).to_f64() / 1000000.0f64
+    let checksum = 0.0f64
+    if outs.len() > 0u64 {
+        for i in 0u64..outs[0].data.len() { checksum += outs[0].data[i].to_f64() }
+    }
+    let ms_text = ""
+    let sum_text = ""
+    std.text.push_f64(mut ms_text, ms, 3u8)
+    std.text.push_f64(mut sum_text, checksum, 4u8)
+    std.sys.Stdio.write_out("ppocr_cpu_bench ms=${ms_text} checksum=${sum_text}\n") catch { _ => {} }
     0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let threads = 1u64
+    if args.len() > 0u64 {
+        threads = std.text.parse_u64(args[0u64]) catch { _ => 1u64 }
+    }
+    if threads <= 1u64 {
+        return provide { marrow_core.Backend.CpuSimd } { run_bench() }
+    }
+    provide { std.tasks.PoolTasks, marrow_cpu_mt.CpuMt } { run_bench() }
 }

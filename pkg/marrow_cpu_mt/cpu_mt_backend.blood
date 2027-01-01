@@ -239,6 +239,66 @@ fn compute_gemm_tile_packed(
     out
 }
 
+/// Same-shape NN product used by column slices. Matches the CpuSimd `f32x8` accumulation order.
+@overflow(wrap)
+fn gemm_nn_packed(m: u64, n: u64, k: u64, alpha: f32, a: [f32], lda: u64, b: [f32], ldb: u64, mut c: [f32], ldc: u64) {
+    for row in 0u64..m {
+        let c_row = row * ldc
+        for col in 0u64..n { c[c_row + col] = 0.0f32 }
+    }
+    if m % 8u64 == 0u64 && n >= 8u64 {
+        let row = 0u64
+        while row < m {
+            let p = 0u64
+            while p < k {
+                let j = 0u64
+                while j + 8u64 <= n {
+                    let bv = std.simd.f32x8.load_slice(b, p * ldb + j)
+                    let r = 0u64
+                    while r < 8u64 {
+                        let av = std.simd.f32x8.splat(alpha * a[(row + r) * lda + p])
+                        let dst = (row + r) * ldc + j
+                        let cv = std.simd.f32x8.load_slice(c, dst)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(av, bv, cv), mut c, dst)
+                        r += 1u64
+                    }
+                    j += 8u64
+                }
+                while j < n {
+                    let bv = b[p * ldb + j]
+                    let r = 0u64
+                    while r < 8u64 {
+                        let dst = (row + r) * ldc + j
+                        c[dst] = c[dst] + alpha * a[(row + r) * lda + p] * bv
+                        r += 1u64
+                    }
+                    j += 1u64
+                }
+                p += 1u64
+            }
+            row += 8u64
+        }
+        return ()
+    }
+    for row in 0u64..m {
+        for p in 0u64..k {
+            let av = alpha * a[row * lda + p]
+            let a8 = std.simd.f32x8.splat(av)
+            let j = 0u64
+            while j + 8u64 <= n {
+                let cv = std.simd.f32x8.load_slice(c, row * ldc + j)
+                let bv = std.simd.f32x8.load_slice(b, p * ldb + j)
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(a8, bv, cv), mut c, row * ldc + j)
+                j += 8u64
+            }
+            while j < n {
+                c[row * ldc + j] = c[row * ldc + j] + av * b[p * ldb + j]
+                j += 1u64
+            }
+        }
+    }
+}
+
 @overflow(wrap)
 pub fn gemm_f32_mt(
     trans_a: bool,
@@ -274,14 +334,51 @@ pub fn gemm_f32_mt(
         return ()
     }
 
-    if m < 12u64 && (n * k) >= 32768u64 && !trans_a {
-        let chunk_n: u64 = 64u64
-        let n_chunks = (n + chunk_n - 1u64) / chunk_n
+    if m < 12u64 && (n * k) >= 32768u64 && !trans_a && !trans_b {
+        let workers = std.tasks.Tasks.width()
+        if workers <= 1u64 {
+            provide { marrow_core.Backend.CpuSimd } {
+                marrow_core.Backend.gemm_f32(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, 1.0f32, mut c, ldc)
+            }
+            return ()
+        }
+        let n_chunks = if workers < n { workers } else { n }
+        let chunk_n = (n + n_chunks - 1u64) / n_chunks
         let cids = Vec.with_capacity<u64>(n_chunks)
         for ci in 0u64..n_chunks { cids.push(ci) }
         let res_chunks = std.tasks.par_map(cids.view_of(), |ci: u64| {
             let j0 = ci * chunk_n
-            let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
+            let jn = if j0 >= n { 0u64 } else if n - j0 < chunk_n { n - j0 } else { chunk_n }
+            let buf = Vec.with_capacity<f32>(m * jn)
+            for _z in 0u64..(m * jn) { buf.push(0.0f32) }
+            if jn > 0u64 {
+                gemm_nn_packed(m, jn, k, alpha, a, lda, b[j0..b.len()], ldb, mut buf.view_of_mut(), jn)
+            }
+            buf
+        })
+        for ci in 0u64..n_chunks {
+            let j0 = ci * chunk_n
+            let jn = if j0 >= n { 0u64 } else if n - j0 < chunk_n { n - j0 } else { chunk_n }
+            if jn > 0u64 && res_chunks.get_view(ci) is .Some(chunk) {
+                for r in 0u64..m {
+                    let cr = r * ldc + j0
+                    let tr = r * jn
+                    for jj in 0u64..jn { c[cr + jj] = c[cr + jj] + chunk[tr + jj] }
+                }
+            }
+        }
+        return ()
+    }
+
+    if m < 12u64 && (n * k) >= 32768u64 && !trans_a {
+        let workers = std.tasks.Tasks.width()
+        let n_chunks = if workers == 0u64 { 1u64 } else if workers < n { workers } else { n }
+        let chunk_n = (n + n_chunks - 1u64) / n_chunks
+        let cids = Vec.with_capacity<u64>(n_chunks)
+        for ci in 0u64..n_chunks { cids.push(ci) }
+        let res_chunks = std.tasks.par_map(cids.view_of(), |ci: u64| {
+            let j0 = ci * chunk_n
+            let jn = if j0 >= n { 0u64 } else if n - j0 < chunk_n { n - j0 } else { chunk_n }
             let buf = Vec.with_capacity<f32>(m * jn)
             for _z in 0u64..(m * jn) { buf.push(0.0f32) }
             if trans_b {
@@ -368,7 +465,7 @@ pub fn gemm_f32_mt(
         for ci in 0u64..n_chunks {
             let j0 = ci * chunk_n
             let jn = if n - j0 < chunk_n { n - j0 } else { chunk_n }
-            if res_chunks.get_view(ci) is .Some(chunk) {
+            if jn > 0u64 && res_chunks.get_view(ci) is .Some(chunk) {
                 for r in 0u64..m {
                     let cr = r * ldc + j0
                     let tr = r * jn

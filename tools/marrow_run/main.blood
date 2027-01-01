@@ -35,6 +35,7 @@ extern service DiskFsSys {
 
 extern service RunGpuSys {
     fn training_peak_bytes() -> u64 = "marrow_run_training_peak_bytes"
+    fn set_blood_threads(@ptr text: [u8], len: u64) -> i32 = "marrow_run_set_blood_threads"
     fn gpu_init(kind: i32) -> i32 = "marrow_run_gpu_init"
     fn has_packed_gguf() -> i32 = "marrow_run_has_packed_gguf"
     fn has_cuda() -> i32 = "marrow_run_has_cuda"
@@ -901,6 +902,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
                 return 2u8
             }
             threads = parsed_t
+            if threads > 1u64 {
+                let thread_text = std.text.show(threads)
+                let thread_bytes = std.bytes.of_str(thread_text)
+                provide { RunGpuSys } {
+                    let _set = RunGpuSys.set_blood_threads(thread_bytes.view_of(), thread_bytes.len())
+                }
+            }
             idx += 2u64
             continue
         }
