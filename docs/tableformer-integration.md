@@ -30,7 +30,7 @@ Load path: safetensors into `marrow_vision`. The decode loop is autoregressive a
 4. Call `TableFormer.predict_page` with the page, DPI, table boxes, and text cells. The tag decoder caches self-attention keys and values, and it caches encoder-memory keys and values for the table. Per-call tensors are released before the next call.
 5. Read `TableResult.cells`. Each cell has text, box, row and column offsets, spans, and header flags.
 
-`predict_page` scales the page to 144 DPI, resizes page height to 1024 when needed, crops each table, runs TableFormer, matches text cells, and scales boxes back to the input image.
+`predict_page` scales the page to 144 DPI, resizes page height to 1024 when needed, crops each table, runs TableFormer, matches text cells, and scales boxes back to the input image. Both page resizes use OpenCV `INTER_AREA`. Downscale uses the area kernel. Upscale uses the bilinear coefficients OpenCV selects for `INTER_AREA`. The 448 crop resize stays the bilinear path used by docling `T.Resize`.
 
 Text cells use top-left boxes in the input image. Empty strings are dropped. Matching uses intersection over the text-cell area, then the docling post-processor.
 
