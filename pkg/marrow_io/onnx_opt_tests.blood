@@ -1,0 +1,70 @@
+/// Load-time Conv affine folding against the unfused graph.
+namespace marrow_io
+
+fn onnx_opt_node(op: str, inputs: [str], output: str) -> OnnxNode {
+    let ins = Vec.new<str>()
+    for i in 0u64..inputs.len() { ins.push(inputs[i].clone()) }
+    let outs = Vec.new<str>()
+    outs.push(output.clone())
+    OnnxNode { op_type: op.clone(), inputs: move ins, outputs: move outs, attrs: Vec.new<OnnxAttr>() }
+}
+
+fn onnx_opt_close(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let d = a[i] - b[i]
+        if d > 0.00001f32 || d < -0.00001f32 { return false }
+    }
+    true
+}
+
+test "onnx optimizer folds scalar Mul and Add into Conv" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let inits = Map.new<str, OnnxTensor>()
+            inits.insert("w", onnx_test_operand("w", [1u64, 1u64, 1u64, 1u64], [2.0f32]))
+            inits.insert("b", onnx_test_operand("b", [1u64], [0.5f32]))
+            inits.insert("s", onnx_test_operand("s", [1u64], [3.0f32]))
+            inits.insert("a", onnx_test_operand("a", [1u64], [1.25f32]))
+            let nodes = Vec.new<OnnxNode>()
+            nodes.push(onnx_opt_node("Conv", ["x", "w", "b"], "c"))
+            nodes.push(onnx_opt_node("Mul", ["s", "c"], "m"))
+            nodes.push(onnx_opt_node("Add", ["m", "a"], "y"))
+            let prog = OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["y"],
+                initializers: inits, i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
+            }
+            let x = onnx_test_operand("x", [1u64, 1u64, 1u64, 2u64], [1.0f32, -2.0f32])
+            let raw = run_onnx_f32(prog, [clone_onnx_tensor(x)])?
+            let folded = onnx_optimize_program(move prog)
+            let fused_only_conv = true
+            for i in 0u64..folded.nodes.len() {
+                if folded.nodes[i].op_type == "Mul" || folded.nodes[i].op_type == "Add" { fused_only_conv = false }
+            }
+            assert(fused_only_conv)
+            let opt = run_onnx_f32(folded, [x])?
+            assert(raw.len() == 1u64 && opt.len() == 1u64)
+            assert(onnx_opt_close(raw[0].data.view_of(), opt[0].data.view_of()))
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx optimizer drops Identity and keeps the producer value" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let nodes = Vec.new<OnnxNode>()
+            nodes.push(onnx_opt_node("Identity", ["x"], "y"))
+            let prog = OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["y"],
+                initializers: Map.new<str, OnnxTensor>(), i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
+            }
+            let folded = onnx_optimize_program(move prog)
+            assert(folded.nodes.len() == 0u64)
+            assert(folded.output_names.len() == 1u64 && folded.output_names[0] == "x")
+            let x = onnx_test_operand("x", [2u64], [4.0f32, -1.5f32])
+            let outs = run_onnx_f32(folded, [x])?
+            assert(outs.len() == 1u64 && outs[0].data.len() == 2u64)
+            assert(outs[0].data[0] == 4.0f32 && outs[0].data[1] == -1.5f32)
+        } catch { _ => assert(false) }
+    }
+}
