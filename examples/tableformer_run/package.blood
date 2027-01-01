@@ -1,0 +1,11 @@
+/// Run TableFormer accurate on a PPM page image and print docling-style table JSON.
+Package {
+    name: "marrow_tableformer_run"
+    version: "0.3.10"
+    entry: "marrow_tableformer_run.main"
+    caps: [.Stdio, .Fs, .Env]
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_vision" }
+    ]
+}

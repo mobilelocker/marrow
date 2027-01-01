@@ -1,0 +1,809 @@
+/// TableFormer accurate TableModel04_rs forward and greedy OTSL decode.
+namespace marrow_vision
+
+pub struct TfBox {
+    pub cx: f32
+    pub cy: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub struct TfPredict {
+    pub tag_ids: Vec<i64>
+    pub rs_seq: Vec<str>
+    pub boxes_xyxy: Vec<f32>
+    pub classes: Vec<i64>
+}
+
+struct Bn {
+    weight: marrow_core.Tensor
+    bias: marrow_core.Tensor
+    mean: marrow_core.Tensor
+    var: marrow_core.Tensor
+}
+
+struct ConvBn {
+    conv: marrow_core.Tensor
+    bn: Bn
+}
+
+struct Basic {
+    conv1: marrow_core.Tensor
+    bn1: Bn
+    conv2: marrow_core.Tensor
+    bn2: Bn
+    down_conv: Option<marrow_core.Tensor>
+    down_bn: Option<Bn>
+    stride: i64
+}
+
+struct EncLayer {
+    in_w: marrow_core.Tensor
+    in_b: marrow_core.Tensor
+    out_w: marrow_core.Tensor
+    out_b: marrow_core.Tensor
+    lin1_w: marrow_core.Tensor
+    lin1_b: marrow_core.Tensor
+    lin2_w: marrow_core.Tensor
+    lin2_b: marrow_core.Tensor
+    n1_w: marrow_core.Tensor
+    n1_b: marrow_core.Tensor
+    n2_w: marrow_core.Tensor
+    n2_b: marrow_core.Tensor
+}
+
+struct DecLayer {
+    self_in_w: marrow_core.Tensor
+    self_in_b: marrow_core.Tensor
+    self_out_w: marrow_core.Tensor
+    self_out_b: marrow_core.Tensor
+    mem_in_w: marrow_core.Tensor
+    mem_in_b: marrow_core.Tensor
+    mem_out_w: marrow_core.Tensor
+    mem_out_b: marrow_core.Tensor
+    lin1_w: marrow_core.Tensor
+    lin1_b: marrow_core.Tensor
+    lin2_w: marrow_core.Tensor
+    lin2_b: marrow_core.Tensor
+    n1_w: marrow_core.Tensor
+    n1_b: marrow_core.Tensor
+    n2_w: marrow_core.Tensor
+    n2_b: marrow_core.Tensor
+    n3_w: marrow_core.Tensor
+    n3_b: marrow_core.Tensor
+}
+
+struct Filter {
+    b0: Basic
+    b1: Basic
+}
+
+pub struct TableFormerModel {
+    pub device: marrow_core.Device
+    stem_conv: marrow_core.Tensor
+    stem_bn: Bn
+    layer1: Vec<Basic>
+    layer2: Vec<Basic>
+    layer3: Vec<Basic>
+    tag_filter: Filter
+    bbox_filter: Filter
+    enc: Vec<EncLayer>
+    dec: Vec<DecLayer>
+    embed: marrow_core.Tensor
+    pe: marrow_core.Tensor
+    fc_w: marrow_core.Tensor
+    fc_b: marrow_core.Tensor
+    enc_att_w: marrow_core.Tensor
+    enc_att_b: marrow_core.Tensor
+    tag_att_w: marrow_core.Tensor
+    tag_att_b: marrow_core.Tensor
+    lang_att_w: marrow_core.Tensor
+    lang_att_b: marrow_core.Tensor
+    full_att_w: marrow_core.Tensor
+    full_att_b: marrow_core.Tensor
+    init_h_w: marrow_core.Tensor
+    init_h_b: marrow_core.Tensor
+    f_beta_w: marrow_core.Tensor
+    f_beta_b: marrow_core.Tensor
+    cls_w: marrow_core.Tensor
+    cls_b: marrow_core.Tensor
+    bb0_w: marrow_core.Tensor
+    bb0_b: marrow_core.Tensor
+    bb1_w: marrow_core.Tensor
+    bb1_b: marrow_core.Tensor
+    bb2_w: marrow_core.Tensor
+    bb2_b: marrow_core.Tensor
+}
+
+fn need(weights: Map<str, marrow_core.Tensor>, name: str) -> marrow_core.Tensor fails { marrow_core.MarrowError } {
+    weights.get(name.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "missing TableFormer tensor ${name}" } }
+}
+
+fn maybe_dev(mut ctx: marrow_core.Context, t: marrow_core.Tensor, device: marrow_core.Device) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.device == device { t } else { ctx.to_device_backend(t, device)? }
+}
+
+fn load_bn(weights: Map<str, marrow_core.Tensor>, prefix: str) -> Bn fails { marrow_core.MarrowError } {
+    Bn {
+        weight: need(weights, "${prefix}.weight")?,
+        bias: need(weights, "${prefix}.bias")?,
+        mean: need(weights, "${prefix}.running_mean")?,
+        var: need(weights, "${prefix}.running_var")?,
+    }
+}
+
+fn load_basic(weights: Map<str, marrow_core.Tensor>, prefix: str, stride: i64, down: bool) -> Basic fails { marrow_core.MarrowError } {
+    let down_conv: Option<marrow_core.Tensor> = if down { .Some(need(weights, "${prefix}.downsample.0.weight")?) } else { .None }
+    let down_bn: Option<Bn> = if down { .Some(load_bn(weights, "${prefix}.downsample.1")?) } else { .None }
+    Basic {
+        conv1: need(weights, "${prefix}.conv1.weight")?,
+        bn1: load_bn(weights, "${prefix}.bn1")?,
+        conv2: need(weights, "${prefix}.conv2.weight")?,
+        bn2: load_bn(weights, "${prefix}.bn2")?,
+        down_conv: down_conv,
+        down_bn: down_bn,
+        stride: stride,
+    }
+}
+
+fn load_enc(weights: Map<str, marrow_core.Tensor>, i: u64) -> EncLayer fails { marrow_core.MarrowError } {
+    let p = "_tag_transformer._encoder.layers.${i}"
+    EncLayer {
+        in_w: need(weights, "${p}.self_attn.in_proj_weight")?,
+        in_b: need(weights, "${p}.self_attn.in_proj_bias")?,
+        out_w: need(weights, "${p}.self_attn.out_proj.weight")?,
+        out_b: need(weights, "${p}.self_attn.out_proj.bias")?,
+        lin1_w: need(weights, "${p}.linear1.weight")?,
+        lin1_b: need(weights, "${p}.linear1.bias")?,
+        lin2_w: need(weights, "${p}.linear2.weight")?,
+        lin2_b: need(weights, "${p}.linear2.bias")?,
+        n1_w: need(weights, "${p}.norm1.weight")?,
+        n1_b: need(weights, "${p}.norm1.bias")?,
+        n2_w: need(weights, "${p}.norm2.weight")?,
+        n2_b: need(weights, "${p}.norm2.bias")?,
+    }
+}
+
+fn load_dec(weights: Map<str, marrow_core.Tensor>, i: u64) -> DecLayer fails { marrow_core.MarrowError } {
+    let p = "_tag_transformer._decoder.layers.${i}"
+    DecLayer {
+        self_in_w: need(weights, "${p}.self_attn.in_proj_weight")?,
+        self_in_b: need(weights, "${p}.self_attn.in_proj_bias")?,
+        self_out_w: need(weights, "${p}.self_attn.out_proj.weight")?,
+        self_out_b: need(weights, "${p}.self_attn.out_proj.bias")?,
+        mem_in_w: need(weights, "${p}.multihead_attn.in_proj_weight")?,
+        mem_in_b: need(weights, "${p}.multihead_attn.in_proj_bias")?,
+        mem_out_w: need(weights, "${p}.multihead_attn.out_proj.weight")?,
+        mem_out_b: need(weights, "${p}.multihead_attn.out_proj.bias")?,
+        lin1_w: need(weights, "${p}.linear1.weight")?,
+        lin1_b: need(weights, "${p}.linear1.bias")?,
+        lin2_w: need(weights, "${p}.linear2.weight")?,
+        lin2_b: need(weights, "${p}.linear2.bias")?,
+        n1_w: need(weights, "${p}.norm1.weight")?,
+        n1_b: need(weights, "${p}.norm1.bias")?,
+        n2_w: need(weights, "${p}.norm2.weight")?,
+        n2_b: need(weights, "${p}.norm2.bias")?,
+        n3_w: need(weights, "${p}.norm3.weight")?,
+        n3_b: need(weights, "${p}.norm3.bias")?,
+    }
+}
+
+fn load_filter(weights: Map<str, marrow_core.Tensor>, prefix: str) -> Filter fails { marrow_core.MarrowError } {
+    Filter {
+        b0: load_basic(weights, "${prefix}.0", 1i64, true)?,
+        b1: load_basic(weights, "${prefix}.1", 1i64, false)?,
+    }
+}
+
+fn move_bn(mut ctx: marrow_core.Context, bn: Bn, device: marrow_core.Device) -> Bn needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    Bn {
+        weight: maybe_dev(mut ctx, bn.weight, device)?,
+        bias: maybe_dev(mut ctx, bn.bias, device)?,
+        mean: maybe_dev(mut ctx, bn.mean, device)?,
+        var: maybe_dev(mut ctx, bn.var, device)?,
+    }
+}
+
+fn move_basic(mut ctx: marrow_core.Context, b: Basic, device: marrow_core.Device) -> Basic needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let down_conv: Option<marrow_core.Tensor> = if b.down_conv is .Some(t) { .Some(maybe_dev(mut ctx, t, device)?) } else { .None }
+    let down_bn: Option<Bn> = if b.down_bn is .Some(bn) { .Some(move_bn(mut ctx, bn, device)?) } else { .None }
+    Basic {
+        conv1: maybe_dev(mut ctx, b.conv1, device)?,
+        bn1: move_bn(mut ctx, b.bn1, device)?,
+        conv2: maybe_dev(mut ctx, b.conv2, device)?,
+        bn2: move_bn(mut ctx, b.bn2, device)?,
+        down_conv: down_conv,
+        down_bn: down_bn,
+        stride: b.stride,
+    }
+}
+
+pub fn TableFormerModel.load(mut ctx: marrow_core.Context, weights: Map<str, marrow_core.Tensor>, device: marrow_core.Device) -> TableFormerModel needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let layer1 = Vec.with_capacity<Basic>(2u64)
+    layer1.push(load_basic(weights, "_encoder._resnet.4.0", 1i64, false)?)
+    layer1.push(load_basic(weights, "_encoder._resnet.4.1", 1i64, false)?)
+    let layer2 = Vec.with_capacity<Basic>(2u64)
+    layer2.push(load_basic(weights, "_encoder._resnet.5.0", 2i64, true)?)
+    layer2.push(load_basic(weights, "_encoder._resnet.5.1", 1i64, false)?)
+    let layer3 = Vec.with_capacity<Basic>(2u64)
+    layer3.push(load_basic(weights, "_encoder._resnet.6.0", 2i64, true)?)
+    layer3.push(load_basic(weights, "_encoder._resnet.6.1", 1i64, false)?)
+    let enc = Vec.with_capacity<EncLayer>(6u64)
+    let dec = Vec.with_capacity<DecLayer>(6u64)
+    for i in 0u64..6u64 {
+        enc.push(load_enc(weights, i)?)
+        dec.push(load_dec(weights, i)?)
+    }
+    let model = TableFormerModel {
+        device: device,
+        stem_conv: need(weights, "_encoder._resnet.0.weight")?,
+        stem_bn: load_bn(weights, "_encoder._resnet.1")?,
+        layer1: layer1,
+        layer2: layer2,
+        layer3: layer3,
+        tag_filter: load_filter(weights, "_tag_transformer._input_filter")?,
+        bbox_filter: load_filter(weights, "_bbox_decoder._input_filter")?,
+        enc: enc,
+        dec: dec,
+        embed: need(weights, "_tag_transformer._embedding.weight")?,
+        pe: need(weights, "_tag_transformer._positional_encoding.pe")?,
+        fc_w: need(weights, "_tag_transformer._fc.weight")?,
+        fc_b: need(weights, "_tag_transformer._fc.bias")?,
+        enc_att_w: need(weights, "_bbox_decoder._attention._encoder_att.weight")?,
+        enc_att_b: need(weights, "_bbox_decoder._attention._encoder_att.bias")?,
+        tag_att_w: need(weights, "_bbox_decoder._attention._tag_decoder_att.weight")?,
+        tag_att_b: need(weights, "_bbox_decoder._attention._tag_decoder_att.bias")?,
+        lang_att_w: need(weights, "_bbox_decoder._attention._language_att.weight")?,
+        lang_att_b: need(weights, "_bbox_decoder._attention._language_att.bias")?,
+        full_att_w: need(weights, "_bbox_decoder._attention._full_att.weight")?,
+        full_att_b: need(weights, "_bbox_decoder._attention._full_att.bias")?,
+        init_h_w: need(weights, "_bbox_decoder._init_h.weight")?,
+        init_h_b: need(weights, "_bbox_decoder._init_h.bias")?,
+        f_beta_w: need(weights, "_bbox_decoder._f_beta.weight")?,
+        f_beta_b: need(weights, "_bbox_decoder._f_beta.bias")?,
+        cls_w: need(weights, "_bbox_decoder._class_embed.weight")?,
+        cls_b: need(weights, "_bbox_decoder._class_embed.bias")?,
+        bb0_w: need(weights, "_bbox_decoder._bbox_embed.layers.0.weight")?,
+        bb0_b: need(weights, "_bbox_decoder._bbox_embed.layers.0.bias")?,
+        bb1_w: need(weights, "_bbox_decoder._bbox_embed.layers.1.weight")?,
+        bb1_b: need(weights, "_bbox_decoder._bbox_embed.layers.1.bias")?,
+        bb2_w: need(weights, "_bbox_decoder._bbox_embed.layers.2.weight")?,
+        bb2_b: need(weights, "_bbox_decoder._bbox_embed.layers.2.bias")?,
+    }
+    let moved = model.to_device(mut ctx, device)?
+    pin_model(mut ctx, moved)?
+    moved
+}
+
+fn pin_bn(mut ctx: marrow_core.Context, bn: Bn) fails { marrow_core.MarrowError } {
+    ctx.pin(bn.weight)?
+    ctx.pin(bn.bias)?
+    ctx.pin(bn.mean)?
+    ctx.pin(bn.var)?
+}
+
+fn pin_basic(mut ctx: marrow_core.Context, b: Basic) fails { marrow_core.MarrowError } {
+    ctx.pin(b.conv1)?
+    ctx.pin(b.conv2)?
+    pin_bn(mut ctx, b.bn1)?
+    pin_bn(mut ctx, b.bn2)?
+    if b.down_conv is .Some(t) { ctx.pin(t)? }
+    if b.down_bn is .Some(bn) { pin_bn(mut ctx, bn)? }
+}
+
+fn pin_model(mut ctx: marrow_core.Context, model: TableFormerModel) fails { marrow_core.MarrowError } {
+    ctx.pin(model.stem_conv)?
+    pin_bn(mut ctx, model.stem_bn)?
+    for i in 0u64..model.layer1.len() { pin_basic(mut ctx, model.layer1[i])? }
+    for i in 0u64..model.layer2.len() { pin_basic(mut ctx, model.layer2[i])? }
+    for i in 0u64..model.layer3.len() { pin_basic(mut ctx, model.layer3[i])? }
+    pin_basic(mut ctx, model.tag_filter.b0)?
+    pin_basic(mut ctx, model.tag_filter.b1)?
+    pin_basic(mut ctx, model.bbox_filter.b0)?
+    pin_basic(mut ctx, model.bbox_filter.b1)?
+    for i in 0u64..model.enc.len() {
+        let e = model.enc[i]
+        ctx.pin(e.in_w)?
+        ctx.pin(e.in_b)?
+        ctx.pin(e.out_w)?
+        ctx.pin(e.out_b)?
+        ctx.pin(e.lin1_w)?
+        ctx.pin(e.lin1_b)?
+        ctx.pin(e.lin2_w)?
+        ctx.pin(e.lin2_b)?
+        ctx.pin(e.n1_w)?
+        ctx.pin(e.n1_b)?
+        ctx.pin(e.n2_w)?
+        ctx.pin(e.n2_b)?
+    }
+    for i in 0u64..model.dec.len() {
+        let d = model.dec[i]
+        ctx.pin(d.self_in_w)?
+        ctx.pin(d.self_in_b)?
+        ctx.pin(d.self_out_w)?
+        ctx.pin(d.self_out_b)?
+        ctx.pin(d.mem_in_w)?
+        ctx.pin(d.mem_in_b)?
+        ctx.pin(d.mem_out_w)?
+        ctx.pin(d.mem_out_b)?
+        ctx.pin(d.lin1_w)?
+        ctx.pin(d.lin1_b)?
+        ctx.pin(d.lin2_w)?
+        ctx.pin(d.lin2_b)?
+        ctx.pin(d.n1_w)?
+        ctx.pin(d.n1_b)?
+        ctx.pin(d.n2_w)?
+        ctx.pin(d.n2_b)?
+        ctx.pin(d.n3_w)?
+        ctx.pin(d.n3_b)?
+    }
+    ctx.pin(model.embed)?
+    ctx.pin(model.pe)?
+    ctx.pin(model.fc_w)?
+    ctx.pin(model.fc_b)?
+    ctx.pin(model.enc_att_w)?
+    ctx.pin(model.enc_att_b)?
+    ctx.pin(model.tag_att_w)?
+    ctx.pin(model.tag_att_b)?
+    ctx.pin(model.lang_att_w)?
+    ctx.pin(model.lang_att_b)?
+    ctx.pin(model.full_att_w)?
+    ctx.pin(model.full_att_b)?
+    ctx.pin(model.init_h_w)?
+    ctx.pin(model.init_h_b)?
+    ctx.pin(model.f_beta_w)?
+    ctx.pin(model.f_beta_b)?
+    ctx.pin(model.cls_w)?
+    ctx.pin(model.cls_b)?
+    ctx.pin(model.bb0_w)?
+    ctx.pin(model.bb0_b)?
+    ctx.pin(model.bb1_w)?
+    ctx.pin(model.bb1_b)?
+    ctx.pin(model.bb2_w)?
+    ctx.pin(model.bb2_b)?
+}
+
+fn TableFormerModel.to_device(model: TableFormerModel, mut ctx: marrow_core.Context, device: marrow_core.Device) -> TableFormerModel needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let layer1 = Vec.with_capacity<Basic>(model.layer1.len())
+    for i in 0u64..model.layer1.len() { layer1.push(move_basic(mut ctx, model.layer1[i], device)?) }
+    let layer2 = Vec.with_capacity<Basic>(model.layer2.len())
+    for i in 0u64..model.layer2.len() { layer2.push(move_basic(mut ctx, model.layer2[i], device)?) }
+    let layer3 = Vec.with_capacity<Basic>(model.layer3.len())
+    for i in 0u64..model.layer3.len() { layer3.push(move_basic(mut ctx, model.layer3[i], device)?) }
+    let enc = Vec.with_capacity<EncLayer>(model.enc.len())
+    for i in 0u64..model.enc.len() {
+        let e = model.enc[i]
+        enc.push(EncLayer {
+            in_w: maybe_dev(mut ctx, e.in_w, device)?, in_b: maybe_dev(mut ctx, e.in_b, device)?,
+            out_w: maybe_dev(mut ctx, e.out_w, device)?, out_b: maybe_dev(mut ctx, e.out_b, device)?,
+            lin1_w: maybe_dev(mut ctx, e.lin1_w, device)?, lin1_b: maybe_dev(mut ctx, e.lin1_b, device)?,
+            lin2_w: maybe_dev(mut ctx, e.lin2_w, device)?, lin2_b: maybe_dev(mut ctx, e.lin2_b, device)?,
+            n1_w: maybe_dev(mut ctx, e.n1_w, device)?, n1_b: maybe_dev(mut ctx, e.n1_b, device)?,
+            n2_w: maybe_dev(mut ctx, e.n2_w, device)?, n2_b: maybe_dev(mut ctx, e.n2_b, device)?,
+        })
+    }
+    let dec = Vec.with_capacity<DecLayer>(model.dec.len())
+    for i in 0u64..model.dec.len() {
+        let d = model.dec[i]
+        dec.push(DecLayer {
+            self_in_w: maybe_dev(mut ctx, d.self_in_w, device)?, self_in_b: maybe_dev(mut ctx, d.self_in_b, device)?,
+            self_out_w: maybe_dev(mut ctx, d.self_out_w, device)?, self_out_b: maybe_dev(mut ctx, d.self_out_b, device)?,
+            mem_in_w: maybe_dev(mut ctx, d.mem_in_w, device)?, mem_in_b: maybe_dev(mut ctx, d.mem_in_b, device)?,
+            mem_out_w: maybe_dev(mut ctx, d.mem_out_w, device)?, mem_out_b: maybe_dev(mut ctx, d.mem_out_b, device)?,
+            lin1_w: maybe_dev(mut ctx, d.lin1_w, device)?, lin1_b: maybe_dev(mut ctx, d.lin1_b, device)?,
+            lin2_w: maybe_dev(mut ctx, d.lin2_w, device)?, lin2_b: maybe_dev(mut ctx, d.lin2_b, device)?,
+            n1_w: maybe_dev(mut ctx, d.n1_w, device)?, n1_b: maybe_dev(mut ctx, d.n1_b, device)?,
+            n2_w: maybe_dev(mut ctx, d.n2_w, device)?, n2_b: maybe_dev(mut ctx, d.n2_b, device)?,
+            n3_w: maybe_dev(mut ctx, d.n3_w, device)?, n3_b: maybe_dev(mut ctx, d.n3_b, device)?,
+        })
+    }
+    TableFormerModel {
+        device: device,
+        stem_conv: maybe_dev(mut ctx, model.stem_conv, device)?,
+        stem_bn: move_bn(mut ctx, model.stem_bn, device)?,
+        layer1: layer1, layer2: layer2, layer3: layer3,
+        tag_filter: Filter { b0: move_basic(mut ctx, model.tag_filter.b0, device)?, b1: move_basic(mut ctx, model.tag_filter.b1, device)? },
+        bbox_filter: Filter { b0: move_basic(mut ctx, model.bbox_filter.b0, device)?, b1: move_basic(mut ctx, model.bbox_filter.b1, device)? },
+        enc: enc, dec: dec,
+        embed: maybe_dev(mut ctx, model.embed, device)?,
+        pe: maybe_dev(mut ctx, model.pe, device)?,
+        fc_w: maybe_dev(mut ctx, model.fc_w, device)?,
+        fc_b: maybe_dev(mut ctx, model.fc_b, device)?,
+        enc_att_w: maybe_dev(mut ctx, model.enc_att_w, device)?,
+        enc_att_b: maybe_dev(mut ctx, model.enc_att_b, device)?,
+        tag_att_w: maybe_dev(mut ctx, model.tag_att_w, device)?,
+        tag_att_b: maybe_dev(mut ctx, model.tag_att_b, device)?,
+        lang_att_w: maybe_dev(mut ctx, model.lang_att_w, device)?,
+        lang_att_b: maybe_dev(mut ctx, model.lang_att_b, device)?,
+        full_att_w: maybe_dev(mut ctx, model.full_att_w, device)?,
+        full_att_b: maybe_dev(mut ctx, model.full_att_b, device)?,
+        init_h_w: maybe_dev(mut ctx, model.init_h_w, device)?,
+        init_h_b: maybe_dev(mut ctx, model.init_h_b, device)?,
+        f_beta_w: maybe_dev(mut ctx, model.f_beta_w, device)?,
+        f_beta_b: maybe_dev(mut ctx, model.f_beta_b, device)?,
+        cls_w: maybe_dev(mut ctx, model.cls_w, device)?,
+        cls_b: maybe_dev(mut ctx, model.cls_b, device)?,
+        bb0_w: maybe_dev(mut ctx, model.bb0_w, device)?,
+        bb0_b: maybe_dev(mut ctx, model.bb0_b, device)?,
+        bb1_w: maybe_dev(mut ctx, model.bb1_w, device)?,
+        bb1_b: maybe_dev(mut ctx, model.bb1_b, device)?,
+        bb2_w: maybe_dev(mut ctx, model.bb2_w, device)?,
+        bb2_b: maybe_dev(mut ctx, model.bb2_b, device)?,
+    }
+}
+
+fn bn_eval(mut ctx: marrow_core.Context, x: marrow_core.Tensor, bn: Bn) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let (y, _m, _v) = ctx.native_batch_norm(x, .Some(bn.weight), .Some(bn.bias), .Some(bn.mean), .Some(bn.var), false, 1.0e-5f32)?
+    y
+}
+
+fn conv(mut ctx: marrow_core.Context, x: marrow_core.Tensor, w: marrow_core.Tensor, stride: i64, pad: i64) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    ctx.conv2d(x, w, .None, stride, stride, pad, pad, 1i64, 1i64, 1i64)?
+}
+
+fn basic_fwd(mut ctx: marrow_core.Context, x: marrow_core.Tensor, b: Basic) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = conv(mut ctx, x, b.conv1, b.stride, 1i64)?
+    h = bn_eval(mut ctx, h, b.bn1)?
+    h = ctx.relu(h)?
+    h = conv(mut ctx, h, b.conv2, 1i64, 1i64)?
+    h = bn_eval(mut ctx, h, b.bn2)?
+    let skip = x
+    if b.down_conv is .Some(dw) {
+        skip = conv(mut ctx, x, dw, b.stride, 0i64)?
+        if b.down_bn is .Some(db) {
+            skip = bn_eval(mut ctx, skip, db)?
+        }
+    }
+    ctx.relu(ctx.add(h, skip)?)?
+}
+
+fn filter_fwd(mut ctx: marrow_core.Context, x: marrow_core.Tensor, f: Filter) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let h = basic_fwd(mut ctx, x, f.b0)?
+    basic_fwd(mut ctx, h, f.b1)?
+}
+
+fn mha(mut ctx: marrow_core.Context, q_in: marrow_core.Tensor, k_in: marrow_core.Tensor, v_in: marrow_core.Tensor, in_w: marrow_core.Tensor, in_b: marrow_core.Tensor, out_w: marrow_core.Tensor, out_b: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let qm = ctx.resolve_meta(q_in)?
+    let km = ctx.resolve_meta(k_in)?
+    let sq = qm.shape[0u64]
+    let sk = km.shape[0u64]
+    let batch = qm.shape[1u64]
+    let dim = 512u64
+    let heads = 8u64
+    let hd = 64u64
+    let qkv_q = ctx.linear(q_in, ctx.slice_dim(in_w, 0i64, 0i64, 512i64, 1i64)?, .Some(ctx.slice_dim(in_b, 0i64, 0i64, 512i64, 1i64)?))?
+    let qkv_k = ctx.linear(k_in, ctx.slice_dim(in_w, 0i64, 512i64, 1024i64, 1i64)?, .Some(ctx.slice_dim(in_b, 0i64, 512i64, 1024i64, 1i64)?))?
+    let qkv_v = ctx.linear(v_in, ctx.slice_dim(in_w, 0i64, 1024i64, 1536i64, 1i64)?, .Some(ctx.slice_dim(in_b, 0i64, 1024i64, 1536i64, 1i64)?))?
+    let q = ctx.permute(ctx.view(ctx.contiguous(qkv_q)?, [sq, batch, heads, hd])?, [1i64, 2i64, 0i64, 3i64])?
+    let k = ctx.permute(ctx.view(ctx.contiguous(qkv_k)?, [sk, batch, heads, hd])?, [1i64, 2i64, 0i64, 3i64])?
+    let v = ctx.permute(ctx.view(ctx.contiguous(qkv_v)?, [sk, batch, heads, hd])?, [1i64, 2i64, 0i64, 3i64])?
+    let scale = 1.0f32 / std.f32.sqrt(hd.to_f32())
+    let attn = ctx.sdpa(q, k, v, false, scale)?
+    let merged = ctx.view(ctx.contiguous(ctx.permute(attn, [2i64, 0i64, 1i64, 3i64])?)?, [sq, batch, dim])?
+    ctx.linear(merged, out_w, .Some(out_b))?
+}
+
+fn enc_layer(mut ctx: marrow_core.Context, x: marrow_core.Tensor, layer: EncLayer) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let attn = mha(mut ctx, x, x, x, layer.in_w, layer.in_b, layer.out_w, layer.out_b)?
+    let h = ctx.layer_norm(ctx.add(x, attn)?, .Some(layer.n1_w), .Some(layer.n1_b), 1.0e-5f32)?
+    let ff = ctx.linear(ctx.relu(ctx.linear(h, layer.lin1_w, .Some(layer.lin1_b))?)?, layer.lin2_w, .Some(layer.lin2_b))?
+    ctx.layer_norm(ctx.add(h, ff)?, .Some(layer.n2_w), .Some(layer.n2_b), 1.0e-5f32)?
+}
+
+fn dec_layer(mut ctx: marrow_core.Context, tgt: marrow_core.Tensor, memory: marrow_core.Tensor, layer: DecLayer) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let tm = ctx.resolve_meta(tgt)?
+    let last = ctx.slice_dim(tgt, 0i64, tm.shape[0u64].to_i64() - 1i64, tm.shape[0u64].to_i64(), 1i64)?
+    let self_attn = mha(mut ctx, last, tgt, tgt, layer.self_in_w, layer.self_in_b, layer.self_out_w, layer.self_out_b)?
+    let h1 = ctx.layer_norm(ctx.add(last, self_attn)?, .Some(layer.n1_w), .Some(layer.n1_b), 1.0e-5f32)?
+    let cross = mha(mut ctx, h1, memory, memory, layer.mem_in_w, layer.mem_in_b, layer.mem_out_w, layer.mem_out_b)?
+    let h2 = ctx.layer_norm(ctx.add(h1, cross)?, .Some(layer.n2_w), .Some(layer.n2_b), 1.0e-5f32)?
+    let ff = ctx.linear(ctx.relu(ctx.linear(h2, layer.lin1_w, .Some(layer.lin1_b))?)?, layer.lin2_w, .Some(layer.lin2_b))?
+    ctx.layer_norm(ctx.add(h2, ff)?, .Some(layer.n3_w), .Some(layer.n3_b), 1.0e-5f32)?
+}
+
+fn tag_name(id: i64) -> str {
+    if id == 4i64 { "ecel" }
+    else { if id == 5i64 { "fcel" }
+    else { if id == 6i64 { "lcel" }
+    else { if id == 7i64 { "ucel" }
+    else { if id == 8i64 { "xcel" }
+    else { if id == 9i64 { "nl" }
+    else { if id == 10i64 { "ched" }
+    else { if id == 11i64 { "rhed" }
+    else { if id == 12i64 { "srow" }
+    else { if id == 2i64 { "<start>" }
+    else { if id == 3i64 { "<end>" }
+    else { if id == 0i64 { "<pad>" }
+    else { "<unk>" } } } } } } } } } } } }
+}
+
+fn argmax13(vals: [f32]) -> i64 {
+    let best = 0i64
+    let best_v = vals[0u64]
+    for i in 1u64..13u64 {
+        if vals[i] > best_v {
+            best_v = vals[i]
+            best = i.to_i64()
+        }
+    }
+    best
+}
+
+fn merge_boxes(a: TfBox, b: TfBox) -> TfBox {
+    let new_w = (b.cx + b.w / 2.0f32) - (a.cx - a.w / 2.0f32)
+    let new_h = (b.cy + b.h / 2.0f32) - (a.cy - a.h / 2.0f32)
+    let new_left = a.cx - a.w / 2.0f32
+    let top_b = b.cy - b.h / 2.0f32
+    let top_a = a.cy - a.h / 2.0f32
+    let new_top = if top_b < top_a { top_b } else { top_a }
+    TfBox { cx: new_left + new_w / 2.0f32, cy: new_top + new_h / 2.0f32, w: new_w, h: new_h }
+}
+
+fn bbox_one(mut ctx: marrow_core.Context, model: TableFormerModel, enc_flat: marrow_core.Tensor, tag_h: marrow_core.Tensor) -> (TfBox, i64) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let mean_enc = ctx.mean_dim(enc_flat, 1i64, false)?
+    let h0 = ctx.linear(mean_enc, model.init_h_w, .Some(model.init_h_b))?
+    let att1 = ctx.linear(enc_flat, model.enc_att_w, .Some(model.enc_att_b))?
+    let att2 = ctx.linear(tag_h, model.tag_att_w, .Some(model.tag_att_b))?
+    let att3 = ctx.linear(h0, model.lang_att_w, .Some(model.lang_att_b))?
+    let att2u = ctx.unsqueeze(att2, 1i64)?
+    let att3u = ctx.unsqueeze(att3, 1i64)?
+    let att = ctx.linear(ctx.relu(ctx.add(ctx.add(att1, att2u)?, att3u)?)?, model.full_att_w, .Some(model.full_att_b))?
+    let att_s = ctx.squeeze(att, 2i64)?
+    let alpha = ctx.softmax(att_s, 1i64)?
+    let weighted = ctx.sum_dim(ctx.mul(enc_flat, ctx.unsqueeze(alpha, 2i64)?)?, 1i64, false)?
+    let gate = ctx.sigmoid(ctx.linear(h0, model.f_beta_w, .Some(model.f_beta_b))?)?
+    let h = ctx.mul(ctx.mul(gate, weighted)?, h0)?
+    let boxv = ctx.sigmoid(ctx.linear(ctx.relu(ctx.linear(ctx.relu(ctx.linear(h, model.bb0_w, .Some(model.bb0_b))?)?, model.bb1_w, .Some(model.bb1_b))?)?, model.bb2_w, .Some(model.bb2_b))?)?
+    let cls = ctx.linear(h, model.cls_w, .Some(model.cls_b))?
+    let bv = ctx.to_f32_vec(boxv)?
+    let cv = ctx.to_f32_vec(cls)?
+    let best = 0i64
+    let best_v = cv[0u64]
+    for i in 1u64..cv.len() {
+        if cv[i] > best_v {
+            best_v = cv[i]
+            best = i.to_i64()
+        }
+    }
+    (TfBox { cx: bv[0u64], cy: bv[1u64], w: bv[2u64], h: bv[3u64] }, best)
+}
+
+/// Return encoder memory head and first-step logits for parity checks.
+pub fn TableFormerModel.debug_heads(model: TableFormerModel, mut ctx: marrow_core.Context, image: marrow_core.Tensor) -> Vec<f32> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let x = ctx.conv2d(image, model.stem_conv, .None, 2i64, 2i64, 3i64, 3i64, 1i64, 1i64, 1i64)?
+    x = ctx.relu(bn_eval(mut ctx, x, model.stem_bn)?)?
+    let (pooled, _idx) = ctx.max_pool2d_with_indices(x, 3u64, 3u64, 2u64, 2u64, 1u64, 1u64)?
+    x = pooled
+    for i in 0u64..model.layer1.len() { x = basic_fwd(mut ctx, x, model.layer1[i])? }
+    for i in 0u64..model.layer2.len() { x = basic_fwd(mut ctx, x, model.layer2[i])? }
+    for i in 0u64..model.layer3.len() { x = basic_fwd(mut ctx, x, model.layer3[i])? }
+    x = ctx.adaptive_avg_pool2d(x, 28u64, 28u64)?
+    let feat = ctx.contiguous(ctx.permute(x, [0i64, 2i64, 3i64, 1i64])?)?
+    let tag_nchw = ctx.permute(feat, [0i64, 3i64, 1i64, 2i64])?
+    let tag_feat = ctx.contiguous(ctx.permute(filter_fwd(mut ctx, tag_nchw, model.tag_filter)?, [0i64, 2i64, 3i64, 1i64])?)?
+    let enc_in = ctx.permute(ctx.view(tag_feat, [1u64, 784u64, 512u64])?, [1i64, 0i64, 2i64])?
+    let memory = enc_in
+    for i in 0u64..model.enc.len() {
+        memory = enc_layer(mut ctx, memory, model.enc[i])?
+    }
+    let mv = ctx.to_f32_vec(ctx.contiguous(memory)?)?
+    let out = Vec.with_capacity<f32>(20u64)
+    out.push(mv[0u64])
+    out.push(mv[1u64])
+    out.push(mv[2u64])
+    let tags = Vec.with_capacity<i64>(2u64)
+    tags.push(2i64)
+    let idx = ctx.from_i64_slice(tags.view_of(), [1u64, 1u64], false)?
+    let emb = ctx.embedding(model.embed, idx)?
+    let pe = ctx.slice_dim(model.pe, 0i64, 0i64, 1i64, 1i64)?
+    let decoded_in = ctx.add(emb, pe)?
+    let layer_in = decoded_in
+    for li in 0u64..model.dec.len() {
+        layer_in = dec_layer(mut ctx, layer_in, memory, model.dec[li])?
+    }
+    let logits = ctx.linear(ctx.squeeze(layer_in, 0i64)?, model.fc_w, .Some(model.fc_b))?
+    let lv = ctx.to_f32_vec(logits)?
+    for i in 0u64..13u64 { out.push(lv[i]) }
+    let cache = Vec.with_capacity<marrow_core.Tensor>(6u64)
+    let first_in = decoded_in
+    let walk = first_in
+    for li in 0u64..model.dec.len() {
+        walk = dec_layer(mut ctx, walk, memory, model.dec[li])?
+        cache.push(walk)
+    }
+    tags.push(5i64)
+    let idx2 = ctx.from_i64_slice(tags.view_of(), [2u64, 1u64], false)?
+    let emb2 = ctx.embedding(model.embed, idx2)?
+    let pe2 = ctx.slice_dim(model.pe, 0i64, 0i64, 2i64, 1i64)?
+    let decoded2 = ctx.add(emb2, pe2)?
+    let d2 = ctx.to_f32_vec(ctx.contiguous(decoded2)?)?
+    out.push(ctx.resolve_meta(decoded2)?.shape[0u64].to_f32())
+    out.push(d2[0u64])
+    out.push(d2[512u64])
+    let step_in = decoded2
+    out.push(ctx.resolve_meta(step_in)?.shape[0u64].to_f32())
+    let last_dbg = ctx.slice_dim(step_in, 0i64, 1i64, 2i64, 1i64)?
+    let lvlast = ctx.to_f32_vec(ctx.contiguous(last_dbg)?)?
+    out.push(lvlast[0u64])
+    for li in 0u64..model.dec.len() {
+        let step_out = dec_layer(mut ctx, step_in, memory, model.dec[li])?
+        if li == 0u64 {
+            out.push(ctx.resolve_meta(step_in)?.shape[0u64].to_f32())
+            out.push(ctx.resolve_meta(cache[li])?.shape[0u64].to_f32())
+            out.push(ctx.resolve_meta(step_out)?.shape[0u64].to_f32())
+        }
+        step_in = ctx.cat([cache[li], step_out], 0i64)?
+        if li == 0u64 { out.push(ctx.resolve_meta(step_in)?.shape[0u64].to_f32()) }
+    }
+    out.push(ctx.resolve_meta(step_in)?.shape[0u64].to_f32())
+    let logits2 = ctx.linear(ctx.squeeze(ctx.slice_dim(step_in, 0i64, ctx.resolve_meta(step_in)?.shape[0u64].to_i64() - 1i64, ctx.resolve_meta(step_in)?.shape[0u64].to_i64(), 1i64)?, 0i64)?, model.fc_w, .Some(model.fc_b))?
+    let lv2 = ctx.to_f32_vec(logits2)?
+    for i in 0u64..13u64 { out.push(lv2[i]) }
+    out
+}
+
+/// Run TableFormer on a prepared `[1, 3, 448, 448]` NCHW tensor.
+pub fn TableFormerModel.predict(model: TableFormerModel, mut ctx: marrow_core.Context, image: marrow_core.Tensor, max_steps: u64) -> TfPredict needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let x = ctx.conv2d(image, model.stem_conv, .None, 2i64, 2i64, 3i64, 3i64, 1i64, 1i64, 1i64)?
+    x = ctx.relu(bn_eval(mut ctx, x, model.stem_bn)?)?
+    let (pooled, _idx) = ctx.max_pool2d_with_indices(x, 3u64, 3u64, 2u64, 2u64, 1u64, 1u64)?
+    x = pooled
+    for i in 0u64..model.layer1.len() { x = basic_fwd(mut ctx, x, model.layer1[i])? }
+    for i in 0u64..model.layer2.len() { x = basic_fwd(mut ctx, x, model.layer2[i])? }
+    for i in 0u64..model.layer3.len() { x = basic_fwd(mut ctx, x, model.layer3[i])? }
+    x = ctx.adaptive_avg_pool2d(x, 28u64, 28u64)?
+    let feat = ctx.contiguous(ctx.permute(x, [0i64, 2i64, 3i64, 1i64])?)?
+    let tag_nchw = ctx.permute(feat, [0i64, 3i64, 1i64, 2i64])?
+    let tag_feat = ctx.contiguous(ctx.permute(filter_fwd(mut ctx, tag_nchw, model.tag_filter)?, [0i64, 2i64, 3i64, 1i64])?)?
+    let enc_in = ctx.permute(ctx.view(tag_feat, [1u64, 784u64, 512u64])?, [1i64, 0i64, 2i64])?
+    let memory = enc_in
+    for i in 0u64..model.enc.len() {
+        memory = enc_layer(mut ctx, memory, model.enc[i])?
+    }
+    let bbox_nchw = ctx.permute(feat, [0i64, 3i64, 1i64, 2i64])?
+    let bbox_feat = ctx.contiguous(ctx.permute(filter_fwd(mut ctx, bbox_nchw, model.bbox_filter)?, [0i64, 2i64, 3i64, 1i64])?)?
+    let enc_flat = ctx.contiguous(ctx.view(bbox_feat, [1u64, 784u64, 512u64])?)?
+    ctx.pin(memory)?
+    ctx.pin(enc_flat)?
+    // Encoder finished. Decode continues below.
+
+    let tags = Vec.with_capacity<i64>(max_steps + 2u64)
+    tags.push(2i64)
+    let output_tags = Vec.with_capacity<i64>(max_steps)
+    let cache = Vec.with_capacity<marrow_core.Tensor>(6u64)
+    let has_cache = false
+    let tag_h = Vec.with_capacity<marrow_core.Tensor>(64u64)
+    let merge_start = Vec.with_capacity<i64>(16u64)
+    let merge_end = Vec.with_capacity<i64>(16u64)
+    let skip_next = true
+    let prev_ucel = false
+    let first_lcel = true
+    let cur_bbox = -1i64
+    let bbox_ind = 0i64
+    let line_num = 0i64
+
+    while output_tags.len() < max_steps {
+        let mark = ctx.begin_scope()
+        let idx = ctx.from_i64_slice(tags.view_of(), [tags.len(), 1u64], false)?
+        let idx_dev = maybe_dev(mut ctx, idx, model.device)?
+        let emb = ctx.embedding(model.embed, idx_dev)?
+        let pe_slice = ctx.slice_dim(model.pe, 0i64, 0i64, tags.len().to_i64(), 1i64)?
+        let decoded_in = ctx.add(emb, pe_slice)?
+        let layer_in = decoded_in
+        for li in 0u64..model.dec.len() {
+            let step_out = dec_layer(mut ctx, layer_in, memory, model.dec[li])?
+            if has_cache {
+                let hist = ctx.cat([cache[li], step_out], 0i64)?
+                ctx.pin(hist)?
+                ctx.unpin_and_release(cache[li])?
+                cache[li] = hist
+                layer_in = hist
+            } else {
+                ctx.pin(step_out)?
+                cache.push(step_out)
+                layer_in = step_out
+            }
+        }
+        has_cache = true
+        let seq = ctx.resolve_meta(layer_in)?.shape[0u64]
+        let last = ctx.contiguous(ctx.squeeze(ctx.slice_dim(layer_in, 0i64, seq.to_i64() - 1i64, seq.to_i64(), 1i64)?, 0i64)?)?
+        let logits = ctx.linear(last, model.fc_w, .Some(model.fc_b))?
+        let lv = ctx.to_f32_vec(logits)?
+        let new_tag = argmax13(lv.view_of())
+        if tags.len() <= 3u64 {
+            // Keep the first logits reachable for host-side checks through tag ids.
+            let _dbg = lv[new_tag.to_u64()]
+        }
+        if line_num == 0i64 && new_tag == 8i64 { new_tag = 6i64 }
+        if prev_ucel && new_tag == 6i64 { new_tag = 5i64 }
+        if new_tag == 3i64 {
+            output_tags.push(new_tag)
+            tags.push(new_tag)
+            ctx.end_scope(mark)
+            break
+        }
+        output_tags.push(new_tag)
+        let last_h = ctx.contiguous(ctx.squeeze(ctx.slice_dim(layer_in, 0i64, ctx.resolve_meta(layer_in)?.shape[0u64].to_i64() - 1i64, ctx.resolve_meta(layer_in)?.shape[0u64].to_i64(), 1i64)?, 0i64)?)?
+        if !skip_next {
+            if new_tag == 5i64 || new_tag == 4i64 || new_tag == 10i64 || new_tag == 11i64 || new_tag == 12i64 || new_tag == 9i64 || new_tag == 7i64 {
+                ctx.pin(last_h)?
+                tag_h.push(last_h)
+                if !first_lcel {
+                    merge_end[merge_end.len() - 1u64] = bbox_ind
+                    bbox_ind = bbox_ind + 1i64
+                }
+                if new_tag != 6i64 {
+                    first_lcel = true
+                }
+            } else {
+                if first_lcel {
+                    ctx.pin(last_h)?
+                    tag_h.push(last_h)
+                    first_lcel = false
+                    cur_bbox = bbox_ind
+                    merge_start.push(cur_bbox)
+                    merge_end.push(-1i64)
+                    bbox_ind = bbox_ind + 1i64
+                }
+            }
+        }
+        if new_tag == 9i64 || new_tag == 7i64 || new_tag == 8i64 { skip_next = true } else { skip_next = false }
+        prev_ucel = new_tag == 7i64
+        tags.push(new_tag)
+        ctx.end_scope(mark)
+    }
+
+    let raw_boxes = Vec.with_capacity<TfBox>(tag_h.len())
+    let raw_cls = Vec.with_capacity<i64>(tag_h.len())
+    for i in 0u64..tag_h.len() {
+        let (bx, cl) = bbox_one(mut ctx, model, enc_flat, tag_h[i])?
+        raw_boxes.push(bx)
+        raw_cls.push(cl)
+    }
+
+    let boxes_xyxy = Vec.with_capacity<f32>(raw_boxes.len() * 4u64)
+    let classes = Vec.with_capacity<i64>(raw_boxes.len())
+    let skip = Vec.with_capacity<i64>(merge_end.len())
+    for i in 0u64..merge_end.len() {
+        if merge_end[i] >= 0i64 { skip.push(merge_end[i]) }
+    }
+    for i in 0u64..raw_boxes.len() {
+        let merged = false
+        for m in 0u64..merge_start.len() {
+            if merge_start[m] == i.to_i64() && merge_end[m] >= 0i64 && merge_end[m].to_u64() < raw_boxes.len() {
+                let mb = merge_boxes(raw_boxes[i], raw_boxes[merge_end[m].to_u64()])
+                boxes_xyxy.push(mb.cx - 0.5f32 * mb.w)
+                boxes_xyxy.push(mb.cy - 0.5f32 * mb.h)
+                boxes_xyxy.push(mb.cx + 0.5f32 * mb.w)
+                boxes_xyxy.push(mb.cy + 0.5f32 * mb.h)
+                classes.push(raw_cls[i])
+                merged = true
+            }
+        }
+        if !merged {
+            let skipped = false
+            for s in 0u64..skip.len() {
+                if skip[s] == i.to_i64() { skipped = true }
+            }
+            if !skipped {
+                let b = raw_boxes[i]
+                boxes_xyxy.push(b.cx - 0.5f32 * b.w)
+                boxes_xyxy.push(b.cy - 0.5f32 * b.h)
+                boxes_xyxy.push(b.cx + 0.5f32 * b.w)
+                boxes_xyxy.push(b.cy + 0.5f32 * b.h)
+                classes.push(raw_cls[i])
+            }
+        }
+    }
+
+    let rs = Vec.with_capacity<str>(output_tags.len())
+    for i in 0u64..output_tags.len() {
+        if output_tags[i] != 3i64 {
+            rs.push(tag_name(output_tags[i]))
+        }
+    }
+    let tag_ids = Vec.with_capacity<i64>(tags.len())
+    for i in 0u64..tags.len() { tag_ids.push(tags[i]) }
+    TfPredict { tag_ids: tag_ids, rs_seq: rs, boxes_xyxy: boxes_xyxy, classes: classes }
+}

@@ -1,0 +1,151 @@
+/// Public TableFormer accurate API for bloodling-serve.
+namespace marrow_vision
+
+pub struct TextCell {
+    pub id: i64
+    pub text: str
+    pub l: f32
+    pub t: f32
+    pub r: f32
+    pub b: f32
+}
+
+pub struct TableBox {
+    pub l: f32
+    pub t: f32
+    pub r: f32
+    pub b: f32
+}
+
+pub struct TableCellOut {
+    pub text: str
+    pub l: f32
+    pub t: f32
+    pub r: f32
+    pub b: f32
+    pub start_row: i64
+    pub end_row: i64
+    pub start_col: i64
+    pub end_col: i64
+    pub row_span: i64
+    pub col_span: i64
+    pub column_header: bool
+    pub row_header: bool
+    pub row_section: bool
+}
+
+pub struct TableResult {
+    pub num_rows: i64
+    pub num_cols: i64
+    pub otsl: Vec<str>
+    pub cells: Vec<TableCellOut>
+    pub raw_boxes: Vec<f32>
+    pub tag_ids: Vec<i64>
+}
+
+pub struct TableFormer {
+    pub model: TableFormerModel
+}
+
+pub fn TableFormer.load_bytes(mut ctx: marrow_core.Context, bytes: [u8], device: marrow_core.Device) -> TableFormer needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let weights = marrow_io.read_safetensors(mut ctx, bytes, true)?
+    let model = TableFormerModel.load(mut ctx, weights, device)?
+    TableFormer { model: model }
+}
+
+pub fn TableFormer.encode_probe(tf: TableFormer, mut ctx: marrow_core.Context, nchw: [f32]) -> Vec<f32> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let image = ctx.from_f32_slice(nchw, [1u64, 3u64, 448u64, 448u64], false)?
+    tf.model.debug_heads(mut ctx, image)?
+}
+
+pub fn TableFormer.predict_table_image(tf: TableFormer, mut ctx: marrow_core.Context, nchw: [f32]) -> TfPredict needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    tf.predict_table_image_steps(mut ctx, nchw, 1024u64)?
+}
+
+pub fn TableFormer.predict_page(
+    tf: TableFormer,
+    mut ctx: marrow_core.Context,
+    rgb: [u8],
+    width: u64,
+    height: u64,
+    dpi: f32,
+    tables: [TableBox],
+    tokens: [TextCell],
+    do_matching: bool,
+) -> Vec<TableResult> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let scale = scale_dpi(dpi)
+    let (sw, sh) = resize_page_hw(width, height, scale)
+    let scaled = if sw == width && sh == height { u8_to_f32(rgb) } else { resize_area_u8(rgb, width, height, sw, sh) }
+    let (pw, ph, page_sf) = fit_page_height(sw, sh)
+    let page = if page_sf == 1.0f32 { scaled } else {
+        let u8page = Vec.with_capacity<u8>(scaled.len())
+        for i in 0u64..scaled.len() {
+            let v = scaled[i]
+            u8page.push(if v < 0.0f32 { 0u8 } else { if v > 255.0f32 { 255u8 } else { std.f32.round(v).to_u8() } })
+        }
+        resize_area_u8(u8page.view_of(), sw, sh, pw, ph)
+    }
+    let out = Vec.with_capacity<TableResult>(tables.len())
+    for ti in 0u64..tables.len() {
+        let box_l = tables[ti].l * scale * page_sf
+        let box_t = tables[ti].t * scale * page_sf
+        let box_r = tables[ti].r * scale * page_sf
+        let box_b = tables[ti].b * scale * page_sf
+        let nchw = prepare_table_tensor(page.view_of(), pw, ph, box_l, box_t, box_r, box_b)?
+        let pred = tf.predict_table_image(mut ctx, nchw.view_of())?
+        let built = build_table_cells(pred.rs_seq.view_of(), pred.boxes_xyxy.view_of(), pred.classes.view_of())
+        let page_cells = translate_boxes(box_l, box_t, box_r, box_b, built.view_of())
+        let pdfs = Vec.with_capacity<PdfTok>(tokens.len())
+        for i in 0u64..tokens.len() {
+            if tokens[i].text != "" {
+                pdfs.push(PdfTok {
+                    id: tokens[i].id, text: tokens[i].text.clone(),
+                    l: tokens[i].l * scale * page_sf, t: tokens[i].t * scale * page_sf,
+                    r: tokens[i].r * scale * page_sf, b: tokens[i].b * scale * page_sf,
+                })
+            }
+        }
+        let cells_out = Vec.with_capacity<TableCellOut>(page_cells.len())
+        if do_matching && pdfs.len() > 0u64 {
+            let matches = intersection_match(page_cells.view_of(), pdfs.view_of())
+            let (fixed, final_matches) = postprocess(page_cells.view_of(), pdfs.view_of(), matches.view_of())
+            let assembled = assemble_cells(fixed.view_of(), pdfs.view_of(), final_matches.view_of())
+            for i in 0u64..assembled.len() {
+                let c = assembled[i]
+                cells_out.push(TableCellOut {
+                    text: c.text.clone(),
+                    l: c.l / (scale * page_sf), t: c.t / (scale * page_sf),
+                    r: c.r / (scale * page_sf), b: c.b / (scale * page_sf),
+                    start_row: c.start_row, end_row: c.end_row, start_col: c.start_col, end_col: c.end_col,
+                    row_span: c.row_span, col_span: c.col_span,
+                    column_header: c.column_header, row_header: c.row_header, row_section: c.row_section,
+                })
+            }
+        } else {
+            for i in 0u64..page_cells.len() {
+                let c = page_cells[i]
+                cells_out.push(TableCellOut {
+                    text: "",
+                    l: c.l / (scale * page_sf), t: c.t / (scale * page_sf),
+                    r: c.r / (scale * page_sf), b: c.b / (scale * page_sf),
+                    start_row: c.row_id, end_row: c.row_id + c.rowspan,
+                    start_col: c.column_id, end_col: c.column_id + c.colspan,
+                    row_span: c.rowspan, col_span: c.colspan,
+                    column_header: c.label == "ched", row_header: c.label == "rhed", row_section: c.label == "srow",
+                })
+            }
+        }
+        let (nr, nc) = grid_size(cells_out.view_of())
+        out.push(TableResult {
+            num_rows: nr, num_cols: nc, otsl: pred.rs_seq, cells: cells_out,
+            raw_boxes: pred.boxes_xyxy, tag_ids: pred.tag_ids,
+        })
+    }
+    out
+}
+
+pub fn TableFormer.predict_table_image_steps(tf: TableFormer, mut ctx: marrow_core.Context, nchw: [f32], max_steps: u64) -> TfPredict needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let image = ctx.from_f32_slice(nchw, [1u64, 3u64, 448u64, 448u64], false)?
+    let image_dev = if tf.model.device == marrow_core.Device.Cpu { image } else { ctx.to_device_backend(image, tf.model.device)? }
+    tf.model.predict(mut ctx, image_dev, max_steps)?
+}
