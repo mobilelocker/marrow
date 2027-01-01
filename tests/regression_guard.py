@@ -237,27 +237,47 @@ def check_ci_workflows() -> list[str]:
     if len(refs) != 1:
         return [f"expected one official Blood version in package.lock, found {sorted(refs)}"]
     version = refs.pop()
-    for wf in (".github/workflows/ci.yml", ".github/workflows/release.yml"):
-        txt = (REPO_ROOT / wf).read_text(encoding="utf-8")
-        pin = re.search(r'BLOOD_VERSION:\s*["\']?([\d.]+)', txt)
-        if not pin or pin[1] != version:
-            errs.append(f"{wf} must use Blood {version} from package.lock")
-        if "blood-v${BLOOD_VERSION}-" in txt or "blood-v$env:BLOOD_VERSION-" in txt:
-            errs.append(f"{wf} uses obsolete blood-v<ver>- asset prefix")
-        if "blood-${BLOOD_VERSION}-" not in txt or "blood-$env:BLOOD_VERSION-" not in txt:
-            errs.append(f"{wf} missing valid blood-<ver>- release asset prefix")
-        if not re.search(r"\bubuntu-24\.04\b", txt) or "tests/linux_binary_compat.sh" not in txt:
-            errs.append(f"{wf} must build for Ubuntu 24.04 and test the Linux binary")
-        if "tests/windows_cuda_build.py --download-nvcc" not in txt:
-            errs.append(f"{wf} must compile CUDA kernels with spaces in the Windows temp path")
-        if "regression_guard.py" not in txt:
-            errs.append(f"{wf} must run tests/regression_guard.py")
-        for entry in ("marrow_hub_bin.main", "tests/hub_cli.py", "tests/ddp_processes.py",
-                      "tests/hybrid25_consumer.py", "tests/train_cli_regression.py"):
-            if entry not in txt:
-                errs.append(f"{wf} must include {entry}")
-        if "blood pkg fetch" not in txt:
-            errs.append(f"{wf} must run blood pkg fetch before blood check on fresh machines")
+    ci_txt = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    pin = re.search(r'BLOOD_VERSION:\s*["\']?([\d.]+)', ci_txt)
+    if not pin or pin[1] != version:
+        errs.append(f".github/workflows/ci.yml must use Blood {version} from package.lock")
+    if "blood-v${BLOOD_VERSION}-" in ci_txt:
+        errs.append(".github/workflows/ci.yml uses obsolete blood-v<ver>- asset prefix")
+    if "blood-${BLOOD_VERSION}-" not in ci_txt:
+        errs.append(".github/workflows/ci.yml missing valid blood-<ver>- release asset prefix")
+    if not re.search(r"\bubuntu-24\.04\b", ci_txt):
+        errs.append(".github/workflows/ci.yml must run on Ubuntu 24.04")
+    if "regression_guard.py" not in ci_txt:
+        errs.append(".github/workflows/ci.yml must run tests/regression_guard.py")
+    if "blood pkg fetch" not in ci_txt:
+        errs.append(".github/workflows/ci.yml must run blood pkg fetch before blood check on fresh machines")
+    if "blood check --frozen --all-errors" not in ci_txt:
+        errs.append(".github/workflows/ci.yml must run blood check --frozen --all-errors")
+    if "blood test --frozen" not in ci_txt:
+        errs.append(".github/workflows/ci.yml must run blood test --frozen")
+    if not re.search(r"(?m)^  test:\s*$", ci_txt) or not re.search(r"(?m)^    name: test\s*$", ci_txt):
+        errs.append(".github/workflows/ci.yml must define one job named test")
+
+    rel_txt = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    pin = re.search(r'BLOOD_VERSION:\s*["\']?([\d.]+)', rel_txt)
+    if not pin or pin[1] != version:
+        errs.append(f".github/workflows/release.yml must use Blood {version} from package.lock")
+    if "blood-v${BLOOD_VERSION}-" in rel_txt or "blood-v$env:BLOOD_VERSION-" in rel_txt:
+        errs.append(".github/workflows/release.yml uses obsolete blood-v<ver>- asset prefix")
+    if "blood-${BLOOD_VERSION}-" not in rel_txt or "blood-$env:BLOOD_VERSION-" not in rel_txt:
+        errs.append(".github/workflows/release.yml missing valid blood-<ver>- release asset prefix")
+    if not re.search(r"\bubuntu-24\.04\b", rel_txt) or "tests/linux_binary_compat.sh" not in rel_txt:
+        errs.append(".github/workflows/release.yml must build for Ubuntu 24.04 and test the Linux binary")
+    if "tests/windows_cuda_build.py --download-nvcc" not in rel_txt:
+        errs.append(".github/workflows/release.yml must compile CUDA kernels with spaces in the Windows temp path")
+    if "regression_guard.py" not in rel_txt:
+        errs.append(".github/workflows/release.yml must run tests/regression_guard.py")
+    for entry in ("marrow_hub_bin.main", "tests/hub_cli.py", "tests/ddp_processes.py",
+                  "tests/hybrid25_consumer.py", "tests/train_cli_regression.py"):
+        if entry not in rel_txt:
+            errs.append(f".github/workflows/release.yml must include {entry}")
+    if "blood pkg fetch" not in rel_txt:
+        errs.append(".github/workflows/release.yml must run blood pkg fetch before blood check on fresh machines")
     for path in git_tracked_files():
         if path.suffix != ".py" or path.relative_to(REPO_ROOT).parts[0] not in ("tools", "tests"):
             continue

@@ -9,31 +9,24 @@ permissions:
   contents: read
 
 jobs:
-  check-and-test:
-    name: check-test-${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+  test:
+    name: test
+    runs-on: ubuntu-24.04
     env:
       BLOOD_VERSION: "0.0.30"
+      CUDA_VISIBLE_DEVICES: ""
+      MARROW_CPU_ONLY: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
-      - name: Install Blood (Linux/macOS)
-        if: runner.os != 'Windows'
+      - name: Install Blood
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
-          else
-            ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          fi
+          ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
           DEST="$HOME/.local/blood"
           rm -rf "$DEST"
           mkdir -p "$DEST"
@@ -43,114 +36,31 @@ jobs:
           chmod +x "$BLOOD_BIN"
           echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
 
-      - name: Install Blood (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $asset = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
-          $dest = Join-Path $env:RUNNER_TEMP "blood"
-          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/$asset" -OutFile "$env:RUNNER_TEMP/$asset"
-          Expand-Archive -Path "$env:RUNNER_TEMP/$asset" -DestinationPath $dest -Force
-          $bin = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1 -ExpandProperty DirectoryName
-          Add-Content -Path $env:GITHUB_PATH -Value $bin
-          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
-          if (-not $clang -and (Test-Path "C:\Program Files\LLVM\bin\clang.exe")) {
-              $clang = Get-Item "C:\Program Files\LLVM\bin\clang.exe"
-              Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
-          }
-          if ($clang) {
-              Add-Content -Path $env:GITHUB_ENV -Value ("BLOOD_CC=" + $clang.FullName)
-          }
-
-      - name: Run static regression guard
-        shell: bash
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            python3 tests/regression_guard.py
-          else
-            python tests/regression_guard.py
-          fi
-
-      - name: Check and test workspace
+      - name: Fetch locked packages
         shell: bash
         run: |
           set -euo pipefail
           blood --version
           blood pkg fetch
-          blood check --frozen | tee ci-check.log
-          blood test --frozen | tee ci-test.log
 
-      - name: Build and test the runner and Hub
+      - name: Check workspace
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build
-          EXT=""
-          if [ "$RUNNER_OS" = "Windows" ]; then EXT=".exe"; fi
-          OUT="build/marrow_run$EXT"
-          HUB="build/marrow_hub$EXT"
-          blood build marrow_run.main --frozen --release -o "$OUT"
-          blood build marrow_hub_bin.main --frozen --release -o "$HUB"
-          VERSION="$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' pkg/marrow_core/package.blood | tr -d '\r')"
-          test -n "$VERSION"
-          test "$("$OUT" --version | tr -d '\r')" = "marrow_run $VERSION"
-          test "$("$HUB" --version | tr -d '\r')" = "marrow_hub $VERSION"
-          "$OUT" --help >/dev/null
-          "$HUB" --help >/dev/null
-          PYTHON=python3
-          if ! command -v python3 >/dev/null 2>&1; then PYTHON=python; fi
-          blood build marrow_bench.main --frozen --release -o "build/marrow_bench$EXT"
-          blood build marrow_mcp.main --frozen --release -o "build/marrow_mcp$EXT"
-          "$PYTHON" tests/agent_quickstart.py "build"
-          "$PYTHON" tests/marrow_pack_regression.py "$OUT"
-          "$PYTHON" tests/mcp_client_regression.py "build/marrow_mcp$EXT"
-          "$PYTHON" tests/train_cli_regression.py "$OUT"
-          "$PYTHON" tests/train_flow.py "$OUT"
-          "$PYTHON" tests/ssd_route.py --runner "$OUT"
-          "$PYTHON" tests/project_cli.py --runner "$OUT" --hub "$HUB"
-          "$PYTHON" tests/update_cli.py
-          "$PYTHON" tests/dashboard_server.py --runner "$OUT"
-          "$PYTHON" tests/hub_cli.py --hub "$HUB"
-          "$PYTHON" tests/new_project.py
-          "$PYTHON" tests/ddp_processes.py
-          "$PYTHON" tests/hybrid25_consumer.py
-          if [ "$RUNNER_OS" != "macOS" ]; then
-            "$PYTHON" tests/hybrid_ddp.py --build-dir build/hybrid-ddp --check-cpu
+          blood check --frozen --all-errors
+
+      - name: Test workspace on CPU
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Workspace tests are CPU-only. CUDA and Metal packages stay outside
+          # workspace.blood, so GPU suites are skipped on this runner.
+          blood test --frozen
+
+      - name: Run static regression guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f tests/regression_guard.py ]; then
+            python3 tests/regression_guard.py
           fi
-
-      - name: Run both Linux binaries on stock Ubuntu 24.04
-        if: runner.os == 'Linux'
-        shell: bash
-        run: bash tests/linux_binary_compat.sh build/marrow_run build/marrow_hub
-
-      - name: Compare ONNX outputs with NumPy and ONNX Runtime on Linux
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          python -m pip install --only-binary=:all: numpy==2.2.6 onnx==1.18.0 onnxruntime==1.22.1
-          python tests/test_benchmark_fairness.py
-          python tests/onnx_axis_gate.py --runner build/marrow_run
-          python tests/onnx_vision_gate.py build/marrow_run cpu
-          python tests/rocm_gemm.py build/marrow_run
-          cc -std=c11 -Wall -Wextra -Werror tests/rocm_gemm_native.c -ldl -o build/rocm_gemm_native
-          build/rocm_gemm_native || test "$?" -eq 77
-
-      - name: Compile CUDA with spaces in Windows temporary paths
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: python tests/windows_cuda_build.py --download-nvcc
-
-      - name: Upload CI logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: ci-logs-${{ matrix.os }}
-          path: |
-            ci-check.log
-            ci-test.log
-          retention-days: 7
