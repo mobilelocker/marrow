@@ -1,6 +1,28 @@
 /// Stateless Backend compute service and pure-Blood Backend.CpuSimd implementation (Spec 01 §6).
 namespace marrow_core
 
+fn cpu_gemm_nn(m: u64, n: u64, k: u64, a: [f32], lda: u64, b: [f32], ldb: u64, mut c: [f32], ldc: u64) {
+    for row in 0u64..m {
+        let c_row = row * ldc
+        for col in 0u64..n { c[c_row + col] = 0.0f32 }
+        for p in 0u64..k {
+            let av = a[row * lda + p]
+            let a8 = std.simd.f32x8.splat(av)
+            let j = 0u64
+            while j + 8u64 <= n {
+                let cv = std.simd.f32x8.load_slice(c, c_row + j)
+                let bv = std.simd.f32x8.load_slice(b, p * ldb + j)
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(a8, bv, cv), mut c, c_row + j)
+                j += 8u64
+            }
+            while j < n {
+                c[c_row + j] = c[c_row + j] + av * b[p * ldb + j]
+                j += 1u64
+            }
+        }
+    }
+}
+
 pub service Backend {
     fn add_f32(lhs: [f32], rhs: [f32], mut out: [f32]);
     fn rmsnorm_f32(input: [f32], weight: [f32], eps: f32, mut out: [f32]);
@@ -636,32 +658,90 @@ pub layer Backend.CpuSimd: Backend {
         let c_in_per_g = c_in / groups
         let c_out_per_g = c_out / groups
         let has_bias = bias.len() >= c_out
-        for b in 0u64..n {
-            for oc in 0u64..c_out {
-                let g = oc / c_out_per_g
-                let ic_start = g * c_in_per_g
-                let b_val = if has_bias { bias[oc] } else { 0.0f32 }
-                for oh in 0u64..h_out {
-                    for ow in 0u64..w_out {
-                        let acc = b_val
-                        for ic_rel in 0u64..c_in_per_g {
-                            let ic = ic_start + ic_rel
-                            for ky in 0u64..kh {
+        let hw_out = h_out * w_out
+        if groups == c_in && c_in == c_out && c_in_per_g == 1u64 {
+            for b in 0u64..n {
+                for ch in 0u64..c_in {
+                    let b_val = if has_bias { bias[ch] } else { 0.0f32 }
+                    let out_base = ((b * c_out + ch) * h_out) * w_out
+                    for p in 0u64..hw_out { out[out_base + p] = b_val }
+                    let in_base = ((b * c_in + ch) * h_in) * w_in
+                    let w_base = ch * kh * kw
+                    for ky in 0u64..kh {
+                        for kx in 0u64..kw {
+                            let wv = weight[w_base + ky * kw + kx]
+                            let w8 = std.simd.f32x8.splat(wv)
+                            for oh in 0u64..h_out {
                                 let ih = oh.to_i64() * stride_h - pad_h + ky.to_i64() * dil_h
-                                if ih >= 0i64 && ih < h_in.to_i64() {
-                                    for kx in 0u64..kw {
+                                if ih < 0i64 || ih >= h_in.to_i64() { continue }
+                                let in_row = in_base + ih.to_u64() * w_in
+                                let out_row = out_base + oh * w_out
+                                if stride_w == 1i64 && dil_w == 1i64 {
+                                    let iw0 = 0i64 - pad_w + kx.to_i64()
+                                    let ow_start: u64 = if iw0 < 0i64 { (0i64 - iw0).to_u64() } else { 0u64 }
+                                    let max_ow_i = w_in.to_i64() - iw0
+                                    let ow_end: u64 = if max_ow_i <= 0i64 { 0u64 } else if max_ow_i.to_u64() < w_out { max_ow_i.to_u64() } else { w_out }
+                                    let ow = ow_start
+                                    while ow + 8u64 <= ow_end {
+                                        let iv = std.simd.f32x8.load_slice(input, in_row + (ow.to_i64() + iw0).to_u64())
+                                        let ov = std.simd.f32x8.load_slice(out, out_row + ow)
+                                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(iv, w8, ov), mut out, out_row + ow)
+                                        ow += 8u64
+                                    }
+                                    while ow < ow_end {
+                                        out[out_row + ow] = out[out_row + ow] + input[in_row + (ow.to_i64() + iw0).to_u64()] * wv
+                                        ow += 1u64
+                                    }
+                                } else {
+                                    for ow in 0u64..w_out {
                                         let iw = ow.to_i64() * stride_w - pad_w + kx.to_i64() * dil_w
                                         if iw >= 0i64 && iw < w_in.to_i64() {
-                                            let in_idx = ((b * c_in + ic) * h_in + ih.to_u64()) * w_in + iw.to_u64()
-                                            let w_idx = ((oc * c_in_per_g + ic_rel) * kh + ky) * kw + kx
-                                            acc += input[in_idx] * weight[w_idx]
+                                            out[out_row + ow] = out[out_row + ow] + input[in_row + iw.to_u64()] * wv
                                         }
                                     }
                                 }
                             }
                         }
-                        let out_idx = ((b * c_out + oc) * h_out + oh) * w_out + ow
-                        out[out_idx] = acc
+                    }
+                }
+            }
+            return ()
+        }
+        let k_col = c_in_per_g * kh * kw
+        let col = Vec.with_capacity<f32>(k_col * hw_out)
+        for _z in 0u64..(k_col * hw_out) { col.push(0.0f32) }
+        for b in 0u64..n {
+            for g in 0u64..groups {
+                let col_row = 0u64
+                for ic_rel in 0u64..c_in_per_g {
+                    let ic = g * c_in_per_g + ic_rel
+                    for ky in 0u64..kh {
+                        for kx in 0u64..kw {
+                            let dst = col_row * hw_out
+                            for oh in 0u64..h_out {
+                                let ih = oh.to_i64() * stride_h - pad_h + ky.to_i64() * dil_h
+                                for ow in 0u64..w_out {
+                                    let iw = ow.to_i64() * stride_w - pad_w + kx.to_i64() * dil_w
+                                    let idx = dst + oh * w_out + ow
+                                    if ih >= 0i64 && ih < h_in.to_i64() && iw >= 0i64 && iw < w_in.to_i64() {
+                                        col[idx] = input[((b * c_in + ic) * h_in + ih.to_u64()) * w_in + iw.to_u64()]
+                                    } else {
+                                        col[idx] = 0.0f32
+                                    }
+                                }
+                            }
+                            col_row += 1u64
+                        }
+                    }
+                }
+                let w_off = g * c_out_per_g * k_col
+                let y_off = (b * c_out + g * c_out_per_g) * hw_out
+                cpu_gemm_nn(c_out_per_g, hw_out, k_col, weight[w_off..(w_off + c_out_per_g * k_col)], k_col, col.view_of(), hw_out, mut out[y_off..(y_off + c_out_per_g * hw_out)], hw_out)
+                if has_bias {
+                    for oc in 0u64..c_out_per_g {
+                        let bv = bias[g * c_out_per_g + oc]
+                        let row = y_off + oc * hw_out
+                        for p in 0u64..hw_out { out[row + p] = out[row + p] + bv }
                     }
                 }
             }
