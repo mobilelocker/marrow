@@ -115,6 +115,61 @@ test "block GEMM uses each signed scale and unsigned offset for all prompt rows"
     }
 }
 
+fn mt_fill(n: u64, scale: f32) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { v.push(((i % 11u64).to_f32() - 5.0f32) * scale) }
+    v
+}
+
+test "CpuMt depthwise and grouped conv match CpuSimd" {
+    let n = 1u64
+    let c = 4u64
+    let h = 6u64
+    let w = 7u64
+    let input = mt_fill(n * c * h * w, 0.07f32)
+    let dw = mt_fill(c * 1u64 * 3u64 * 3u64, 0.05f32)
+    let gw = mt_fill(c * 2u64 * 3u64 * 3u64, 0.04f32)
+    let bias = mt_fill(c, 0.02f32)
+    let cfg_dw = [1i64, 4i64, 6i64, 7i64, 4i64, 3i64, 3i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 4i64]
+    let cfg_g = [1i64, 4i64, 6i64, 7i64, 4i64, 3i64, 3i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 2i64]
+    let out_n = n * c * h * w
+    let simd_dw = Vec.filled<f32>(out_n, 0.0f32)
+    let mt_dw = Vec.filled<f32>(out_n, 0.0f32)
+    let simd_g = Vec.filled<f32>(out_n, 0.0f32)
+    let mt_g = Vec.filled<f32>(out_n, 0.0f32)
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.conv2d_f32(input.view_of(), dw.view_of(), bias.view_of(), cfg_dw, mut simd_dw.view_of_mut())
+        marrow_core.Backend.conv2d_f32(input.view_of(), gw.view_of(), bias.view_of(), cfg_g, mut simd_g.view_of_mut())
+    }
+    provide { std.tasks.PoolTasks, CpuMt } {
+        marrow_core.Backend.conv2d_f32(input.view_of(), dw.view_of(), bias.view_of(), cfg_dw, mut mt_dw.view_of_mut())
+        marrow_core.Backend.conv2d_f32(input.view_of(), gw.view_of(), bias.view_of(), cfg_g, mut mt_g.view_of_mut())
+    }
+    for i in 0u64..out_n {
+        assert(std.f32.abs(mt_dw[i] - simd_dw[i]) < 1.0e-5f32)
+        assert(std.f32.abs(mt_g[i] - simd_g[i]) < 1.0e-5f32)
+    }
+}
+
+test "CpuMt GEMM matches CpuSimd on a conv-sized product" {
+    let m = 8u64
+    let n = 64u64
+    let k = 16u64
+    let a = mt_fill(m * k, 0.03f32)
+    let b = mt_fill(k * n, 0.02f32)
+    let simd = Vec.filled<f32>(m * n, 0.0f32)
+    let mt = Vec.filled<f32>(m * n, 0.0f32)
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.gemm_f32(false, false, m, n, k, 1.0f32, a.view_of(), k, b.view_of(), n, 0.0f32, mut simd.view_of_mut(), n)
+    }
+    provide { std.tasks.PoolTasks, CpuMt } {
+        marrow_core.Backend.gemm_f32(false, false, m, n, k, 1.0f32, a.view_of(), k, b.view_of(), n, 0.0f32, mut mt.view_of_mut(), n)
+    }
+    for i in 0u64..(m * n) {
+        assert(std.f32.abs(mt[i] - simd[i]) < 1.0e-4f32)
+    }
+}
+
 test "wide softmax preserves small tail probabilities in parallel rows" {
     let width = 32000u64
     let data = Vec.with_capacity<f32>(4u64 * width)

@@ -22,6 +22,18 @@ extern uint32_t __stdcall GetModuleFileNameA(void* hModule, char* lpFilename, ui
 
 uint64_t marrow_run_training_peak_bytes(void) { return g_train.peak_bytes; }
 
+int32_t marrow_run_set_blood_threads(const uint8_t* text_ptr, uint64_t text_len) {
+    char buf[16];
+    if (text_ptr == NULL || text_len == 0 || text_len >= sizeof(buf)) return -1;
+    memcpy(buf, text_ptr, (size_t)text_len);
+    buf[text_len] = '\0';
+#ifdef _WIN32
+    return _putenv_s("BLOOD_THREADS", buf) == 0 ? 0 : -1;
+#else
+    return setenv("BLOOD_THREADS", buf, 1);
+#endif
+}
+
 int32_t marrow_fs_mkdir_all(const uint8_t* path_ptr, uint64_t path_len) {
     char buf[2048];
     if (path_len == 0 || path_len >= sizeof(buf)) return -1;

@@ -4,6 +4,7 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+- Make `marrow_run --threads N` set `BLOOD_THREADS` before the CPU pool starts. `marrow_cpu_mt` splits depthwise planes across threads, and small-M GEMM now runs the `f32x8` kernel on one column slice per thread.
 - Run `run_onnx_f32` with one CPU `Context`. Upload each initializer once, keep context op results in that context, release activations after their last use, and copy back to `OnnxTensor` only when a host op or a graph output needs the values.
 - Run CPU `ConvTranspose` with packed GEMM and a column scatter, using `f32x8` on the packed path. Stride, symmetric pad, dilation, output padding, groups and bias stay supported.
 - Run depthwise convolution with `f32x8` across each output row, and run other grouped convolutions with im2col plus GEMM. Reuse one column buffer on the `Context`.
