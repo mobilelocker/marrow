@@ -1,0 +1,420 @@
+/// Docling TableFormer cell matching and MatchingPostProcessor.
+namespace marrow_vision
+
+pub struct MatchCell {
+    pub cell_id: i64
+    pub row_id: i64
+    pub column_id: i64
+    pub l: f32
+    pub t: f32
+    pub r: f32
+    pub b: f32
+    pub cell_class: i64
+    pub label: str
+    pub colspan: i64
+    pub rowspan: i64
+}
+
+pub struct PdfTok {
+    pub id: i64
+    pub text: str
+    pub l: f32
+    pub t: f32
+    pub r: f32
+    pub b: f32
+}
+
+pub struct CellMatch {
+    pub pdf_id: i64
+    pub table_cell_id: i64
+    pub score: f32
+}
+
+fn is_origin(tag: str) -> bool {
+    tag == "fcel" || tag == "ecel" || tag == "ched" || tag == "rhed" || tag == "srow"
+}
+
+fn split_rows(seq: [str]) -> Vec<Vec<str>> {
+    let rows = Vec.with_capacity<Vec<str>>(8u64)
+    let cur = Vec.with_capacity<str>(8u64)
+    for i in 0u64..seq.len() {
+        if seq[i] == "nl" {
+            rows.push(cur)
+            cur = Vec.with_capacity<str>(8u64)
+        } else {
+            cur.push(seq[i].clone())
+        }
+    }
+    if cur.len() > 0u64 { rows.push(cur) }
+    rows
+}
+
+fn pad_square(seq: [str]) -> Vec<str> {
+    let rows = split_rows(seq)
+    let width = 0u64
+    for i in 0u64..rows.len() {
+        if rows[i].len() > width { width = rows[i].len() }
+    }
+    let out = Vec.with_capacity<str>(seq.len() + 8u64)
+    for i in 0u64..rows.len() {
+        for j in 0u64..rows[i].len() { out.push(rows[i][j].clone()) }
+        let n = rows[i].len()
+        while n < width {
+            out.push("lcel")
+            n = n + 1u64
+        }
+        out.push("nl")
+    }
+    out
+}
+
+fn check_right(rows: [Vec<str>], x0: u64, y: u64) -> i64 {
+    let x = x0
+    let distance = 1i64
+    let elem = "lcel"
+    while elem != "fcel" && elem != "ched" && elem != "rhed" && elem != "srow" && elem != "ecel" && elem != "ucel" && elem != "nl" && x + 1u64 < rows[y].len() {
+        x = x + 1u64
+        distance = distance + 1i64
+        elem = rows[y][x].clone()
+    }
+    if elem == "fcel" || elem == "ched" || elem == "rhed" || elem == "srow" || elem == "ecel" || elem == "ucel" || elem == "nl" {
+        distance = distance - 1i64
+    }
+    distance
+}
+
+fn check_down(rows: [Vec<str>], x: u64, y0: u64) -> i64 {
+    let y = y0
+    let distance = 1i64
+    let elem = "ucel"
+    while elem != "fcel" && elem != "ched" && elem != "rhed" && elem != "srow" && elem != "ecel" && elem != "lcel" && elem != "nl" && y + 1u64 < rows.len() {
+        y = y + 1u64
+        distance = distance + 1i64
+        if x < rows[y].len() { elem = rows[y][x].clone() } else { elem = "nl" }
+    }
+    if elem == "fcel" || elem == "ched" || elem == "rhed" || elem == "srow" || elem == "ecel" || elem == "lcel" || elem == "nl" {
+        distance = distance - 1i64
+    }
+    distance
+}
+
+pub fn build_table_cells(rs_seq: [str], boxes_xyxy: [f32], classes: [i64]) -> Vec<MatchCell> {
+    let padded = pad_square(rs_seq)
+    let rows = split_rows(padded.view_of())
+    let cells = Vec.with_capacity<MatchCell>(16u64)
+    let cell_id = 0i64
+    for r in 0u64..rows.len() {
+        for c in 0u64..rows[r].len() {
+            let tag = rows[r][c].clone()
+            if tag == "fcel" || tag == "ecel" || tag == "xcel" || tag == "ched" || tag == "rhed" || tag == "srow" {
+                let l = 0.0f32
+                let t = 0.0f32
+                let rr = 0.0f32
+                let b = 0.0f32
+                let cls = 2i64
+                if cell_id.to_u64() * 4u64 + 3u64 < boxes_xyxy.len() {
+                    let o = cell_id.to_u64() * 4u64
+                    l = boxes_xyxy[o]
+                    t = boxes_xyxy[o + 1u64]
+                    rr = boxes_xyxy[o + 2u64]
+                    b = boxes_xyxy[o + 3u64]
+                }
+                if cell_id.to_u64() < classes.len() { cls = classes[cell_id.to_u64()] }
+                let colspan = 1i64
+                let rowspan = 1i64
+                if is_origin(tag.clone()) {
+                    if c + 1u64 < rows[r].len() && rows[r][c + 1u64] == "lcel" {
+                        colspan = check_right(rows.view_of(), c, r)
+                    }
+                    if r + 1u64 < rows.len() && c < rows[r + 1u64].len() && rows[r + 1u64][c] == "ucel" {
+                        rowspan = check_down(rows.view_of(), c, r)
+                    }
+                    if c + 1u64 < rows[r].len() && rows[r][c + 1u64] == "xcel" {
+                        colspan = check_right(rows.view_of(), c, r)
+                        rowspan = check_down(rows.view_of(), c, r)
+                    }
+                }
+                cells.push(MatchCell {
+                    cell_id: cell_id, row_id: r.to_i64(), column_id: c.to_i64(),
+                    l: l, t: t, r: rr, b: b, cell_class: cls, label: tag,
+                    colspan: colspan, rowspan: rowspan,
+                })
+                cell_id = cell_id + 1i64
+            }
+        }
+    }
+    cells
+}
+
+pub fn translate_boxes(table_l: f32, table_t: f32, table_r: f32, table_b: f32, cells: [MatchCell]) -> Vec<MatchCell> {
+    let w = table_r - table_l
+    let h = table_b - table_t
+    let out = Vec.with_capacity<MatchCell>(cells.len())
+    for i in 0u64..cells.len() {
+        let c = cells[i]
+        let x1 = table_l + w * c.l
+        let y1 = table_b - h * c.t
+        let x2 = table_l + w * c.r
+        let y2 = table_b - h * c.b
+        let pl = x1
+        let pt = table_b - y1 + table_t
+        let pr = x2
+        let pb = table_b - y2 + table_t
+        out.push(MatchCell {
+            cell_id: c.cell_id, row_id: c.row_id, column_id: c.column_id,
+            l: pl, t: pt, r: pr, b: pb, cell_class: c.cell_class, label: c.label.clone(),
+            colspan: c.colspan, rowspan: c.rowspan,
+        })
+    }
+    out
+}
+
+fn intersects(a: MatchCell, p: PdfTok) -> bool {
+    !(a.r < p.l || p.r < a.l || a.t > p.b || p.t > a.b)
+}
+
+fn inter_area(a: MatchCell, p: PdfTok) -> f32 {
+    if !intersects(a, p) { return 0.0f32 }
+    let l = if a.l > p.l { a.l } else { p.l }
+    let t = if a.t > p.t { a.t } else { p.t }
+    let r = if a.r < p.r { a.r } else { p.r }
+    let b = if a.b < p.b { a.b } else { p.b }
+    let w = r - l
+    let h = b - t
+    if w <= 0.0f32 || h <= 0.0f32 { 0.0f32 } else { w * h }
+}
+
+pub fn intersection_match(cells: [MatchCell], pdfs: [PdfTok]) -> Vec<CellMatch> {
+    let out = Vec.with_capacity<CellMatch>(pdfs.len())
+    for i in 0u64..cells.len() {
+        for j in 0u64..pdfs.len() {
+            let area = (pdfs[j].r - pdfs[j].l) * (pdfs[j].b - pdfs[j].t)
+            let ia = inter_area(cells[i], pdfs[j])
+            if ia > 0.0f32 && area > 0.0f32 {
+                out.push(CellMatch { pdf_id: pdfs[j].id, table_cell_id: cells[i].cell_id, score: ia / area })
+            }
+        }
+    }
+    out
+}
+
+fn median(vals: [f32]) -> f32 {
+    if vals.len() == 0u64 { return 0.0f32 }
+    let copy = Vec.with_capacity<f32>(vals.len())
+    for i in 0u64..vals.len() { copy.push(vals[i]) }
+    for i in 1u64..copy.len() {
+        let j = i
+        while j > 0u64 && copy[j - 1u64] > copy[j] {
+            let tmp = copy[j - 1u64]
+            copy[j - 1u64] = copy[j]
+            copy[j] = tmp
+            j = j - 1u64
+        }
+    }
+    let n = copy.len()
+    if n % 2u64 == 1u64 { copy[n / 2u64] } else { (copy[n / 2u64 - 1u64] + copy[n / 2u64]) / 2.0f32 }
+}
+
+fn clone_cell(c: MatchCell) -> MatchCell {
+    MatchCell {
+        cell_id: c.cell_id, row_id: c.row_id, column_id: c.column_id,
+        l: c.l, t: c.t, r: c.r, b: c.b, cell_class: c.cell_class, label: c.label.clone(),
+        colspan: c.colspan, rowspan: c.rowspan,
+    }
+}
+
+fn clone_pdf(p: PdfTok) -> PdfTok {
+    PdfTok { id: p.id, text: p.text.clone(), l: p.l, t: p.t, r: p.r, b: p.b }
+}
+
+fn clone_match(m: CellMatch) -> CellMatch {
+    CellMatch { pdf_id: m.pdf_id, table_cell_id: m.table_cell_id, score: m.score }
+}
+
+fn cell_by_id(cells: [MatchCell], id: i64) -> Option<MatchCell> {
+    for i in 0u64..cells.len() {
+        if cells[i].cell_id == id { return .Some(clone_cell(cells[i])) }
+    }
+    .None
+}
+
+fn matched_ids(matches: [CellMatch]) -> Vec<i64> {
+    let ids = Vec.with_capacity<i64>(matches.len())
+    for i in 0u64..matches.len() {
+        let seen = false
+        for j in 0u64..ids.len() { if ids[j] == matches[i].table_cell_id { seen = true } }
+        if !seen { ids.push(matches[i].table_cell_id) }
+    }
+    ids
+}
+
+fn has_id(ids: [i64], id: i64) -> bool {
+    for i in 0u64..ids.len() { if ids[i] == id { return true } }
+    false
+}
+
+pub fn postprocess(cells_in: [MatchCell], pdfs_in: [PdfTok], matches_in: [CellMatch]) -> (Vec<MatchCell>, Vec<CellMatch>) {
+    let pdfs = Vec.with_capacity<PdfTok>(pdfs_in.len())
+    for i in 0u64..pdfs_in.len() {
+        if pdfs_in[i].text != "" { pdfs.push(clone_pdf(pdfs_in[i])) }
+    }
+    let cells = Vec.with_capacity<MatchCell>(cells_in.len())
+    for i in 0u64..cells_in.len() { cells.push(clone_cell(cells_in[i])) }
+    let matches = if matches_in.len() == 0u64 { intersection_match(cells.view_of(), pdfs.view_of()) } else {
+        let m = Vec.with_capacity<CellMatch>(matches_in.len())
+        for i in 0u64..matches_in.len() { m.push(clone_match(matches_in[i])) }
+        m
+    }
+    let cols = 1i64
+    let rows = 1i64
+    let max_id = 0i64
+    for i in 0u64..cells.len() {
+        if cells[i].column_id > cols { cols = cells[i].column_id }
+        if cells[i].row_id > rows { rows = cells[i].row_id }
+        if cells[i].cell_id > max_id { max_id = cells[i].cell_id }
+    }
+    cols = cols + 1i64
+    rows = rows + 1i64
+    let good_ids = matched_ids(matches.view_of())
+    let fixed = Vec.with_capacity<MatchCell>(cells.len())
+    for col in 0i64..cols {
+        let good = Vec.with_capacity<MatchCell>(8u64)
+        let bad = Vec.with_capacity<MatchCell>(8u64)
+        for i in 0u64..cells.len() {
+            if cells[i].column_id == col {
+                if cells[i].cell_class > 1i64 && has_id(good_ids.view_of(), cells[i].cell_id) {
+                    good.push(clone_cell(cells[i]))
+                } else {
+                    bad.push(clone_cell(cells[i]))
+                }
+            }
+        }
+        let lefts = Vec.with_capacity<f32>(good.len())
+        let rights = Vec.with_capacity<f32>(good.len())
+        let mids = Vec.with_capacity<f32>(good.len())
+        for i in 0u64..good.len() {
+            lefts.push(good[i].l)
+            rights.push(good[i].r)
+            mids.push((good[i].l + good[i].r) / 2.0f32)
+        }
+        let align = "left"
+        if lefts.len() > 0u64 {
+            let dl = max_f(lefts.view_of()) - min_f(lefts.view_of())
+            let dm = max_f(mids.view_of()) - min_f(mids.view_of())
+            let dr = max_f(rights.view_of()) - min_f(rights.view_of())
+            if dm < dl && dm <= dr { align = "middle" }
+            else { if dr < dl && dr < dm { align = "right" } }
+        }
+        let xs = Vec.with_capacity<f32>(good.len())
+        let ws = Vec.with_capacity<f32>(good.len())
+        let hs = Vec.with_capacity<f32>(good.len())
+        for i in 0u64..good.len() {
+            if good[i].rowspan <= 1i64 && good[i].colspan <= 1i64 && good[i].cell_class > 1i64 {
+                if align == "middle" { xs.push((good[i].l + good[i].r) / 2.0f32) }
+                else { if align == "right" { xs.push(good[i].r) } else { xs.push(good[i].l) } }
+                ws.push(good[i].r - good[i].l)
+                hs.push(good[i].b - good[i].t)
+            }
+        }
+        let median_x = if xs.len() > 0u64 { median(xs.view_of()) } else { 0.0f32 }
+        for i in 0u64..good.len() { fixed.push(clone_cell(good[i])) }
+        for i in 0u64..bad.len() {
+            let c = bad[i]
+            let width = c.r - c.l
+            let nl = median_x
+            let nr = median_x + width
+            if align == "middle" {
+                nl = median_x - width / 2.0f32
+                nr = nl + width
+            }
+            if align == "right" {
+                nl = median_x - width
+                nr = median_x
+            }
+            fixed.push(MatchCell {
+                cell_id: c.cell_id, row_id: c.row_id, column_id: c.column_id,
+                l: nl, t: c.t, r: nr, b: c.b, cell_class: c.cell_class, label: c.label.clone(),
+                colspan: c.colspan, rowspan: c.rowspan,
+            })
+        }
+    }
+    let ioc = intersection_match(fixed.view_of(), pdfs.view_of())
+    let final_matches = Vec.with_capacity<CellMatch>(pdfs.len())
+    for j in 0u64..pdfs.len() {
+        let best = -1i64
+        let best_s = -1.0f32
+        for i in 0u64..ioc.len() {
+            if ioc[i].pdf_id == pdfs[j].id && ioc[i].score > best_s {
+                best_s = ioc[i].score
+                best = i.to_i64()
+            }
+        }
+        if best >= 0i64 { final_matches.push(clone_match(ioc[best.to_u64()])) }
+    }
+    (fixed, final_matches)
+}
+
+fn min_f(vals: [f32]) -> f32 {
+    let m = vals[0u64]
+    for i in 1u64..vals.len() { if vals[i] < m { m = vals[i] } }
+    m
+}
+
+fn max_f(vals: [f32]) -> f32 {
+    let m = vals[0u64]
+    for i in 1u64..vals.len() { if vals[i] > m { m = vals[i] } }
+    m
+}
+
+pub fn assemble_cells(cells: [MatchCell], pdfs: [PdfTok], matches: [CellMatch]) -> Vec<TableCellOut> {
+    let out = Vec.with_capacity<TableCellOut>(matches.len())
+    let seen = Vec.with_capacity<str>(matches.len())
+    for i in 0u64..matches.len() {
+        let key = "${matches[i].table_cell_id}"
+        let already = false
+        for s in 0u64..seen.len() { if seen[s] == key { already = true } }
+        if already { continue }
+        seen.push(key)
+        if cell_by_id(cells, matches[i].table_cell_id) is .Some(tc) {
+            let text = ""
+            let l = tc.l
+            let t = tc.t
+            let r = tc.r
+            let b = tc.b
+            for j in 0u64..matches.len() {
+                if matches[j].table_cell_id == tc.cell_id {
+                    for p in 0u64..pdfs.len() {
+                        if pdfs[p].id == matches[j].pdf_id {
+                            if text != "" { text = "${text} " }
+                            text = "${text}${pdfs[p].text}"
+                            if pdfs[p].l < l { l = pdfs[p].l }
+                            if pdfs[p].t < t { t = pdfs[p].t }
+                            if pdfs[p].r > r { r = pdfs[p].r }
+                            if pdfs[p].b > b { b = pdfs[p].b }
+                        }
+                    }
+                }
+            }
+            out.push(TableCellOut {
+                text: text, l: l, t: t, r: r, b: b,
+                start_row: tc.row_id, end_row: tc.row_id + tc.rowspan,
+                start_col: tc.column_id, end_col: tc.column_id + tc.colspan,
+                row_span: tc.rowspan, col_span: tc.colspan,
+                column_header: tc.label == "ched",
+                row_header: tc.label == "rhed",
+                row_section: tc.label == "srow",
+            })
+        }
+    }
+    out
+}
+
+pub fn grid_size(cells: [TableCellOut]) -> (i64, i64) {
+    let rows = 0i64
+    let cols = 0i64
+    for i in 0u64..cells.len() {
+        if cells[i].end_row > rows { rows = cells[i].end_row }
+        if cells[i].end_col > cols { cols = cells[i].end_col }
+    }
+    (rows, cols)
+}

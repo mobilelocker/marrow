@@ -1,0 +1,50 @@
+/// Unit tests for TableFormer OTSL cells, bbox translation, and matching.
+namespace marrow_vision
+
+test "otsl 2x2 grid builds four origin cells" {
+    let seq = Vec.with_capacity<str>(6u64)
+    seq.push("fcel")
+    seq.push("fcel")
+    seq.push("nl")
+    seq.push("ecel")
+    seq.push("fcel")
+    seq.push("nl")
+    let boxes = Vec.with_capacity<f32>(16u64)
+    for _i in 0u64..16u64 { boxes.push(0.1f32) }
+    let classes = Vec.with_capacity<i64>(4u64)
+    for _i in 0u64..4u64 { classes.push(2i64) }
+    let cells = build_table_cells(seq.view_of(), boxes.view_of(), classes.view_of())
+    assert(cells.len() == 4u64)
+    assert(cells[0u64].row_id == 0i64 && cells[0u64].column_id == 0i64)
+    assert(cells[3u64].row_id == 1i64 && cells[3u64].column_id == 1i64)
+    assert(cells[2u64].label == "ecel")
+}
+
+test "horizontal span counts lcel continuation" {
+    let seq = Vec.with_capacity<str>(4u64)
+    seq.push("fcel")
+    seq.push("lcel")
+    seq.push("fcel")
+    seq.push("nl")
+    let boxes = Vec.with_capacity<f32>(8u64)
+    for _i in 0u64..8u64 { boxes.push(0.2f32) }
+    let classes = [2i64, 2i64]
+    let cells = build_table_cells(seq.view_of(), boxes.view_of(), classes)
+    assert(cells.len() == 2u64)
+    assert(cells[0u64].colspan == 2i64)
+}
+
+test "intersection match keeps a token inside a cell" {
+    let cells = Vec.with_capacity<MatchCell>(1u64)
+    cells.push(MatchCell {
+        cell_id: 0i64, row_id: 0i64, column_id: 0i64,
+        l: 0.0f32, t: 0.0f32, r: 10.0f32, b: 10.0f32,
+        cell_class: 2i64, label: "fcel", colspan: 1i64, rowspan: 1i64,
+    })
+    let pdfs = Vec.with_capacity<PdfTok>(1u64)
+    pdfs.push(PdfTok { id: 7i64, text: "A", l: 1.0f32, t: 1.0f32, r: 4.0f32, b: 4.0f32 })
+    let matches = intersection_match(cells.view_of(), pdfs.view_of())
+    assert(matches.len() == 1u64)
+    assert(matches[0u64].pdf_id == 7i64)
+    assert(matches[0u64].score > 0.99f32)
+}

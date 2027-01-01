@@ -31,5 +31,6 @@ Workspace {
         "examples/rnn_sequence",
         "examples/transformer_lm",
         "examples/pt2_inference",
+        "examples/tableformer_run",
     ]
 }

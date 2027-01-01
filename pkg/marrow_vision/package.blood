@@ -1,4 +1,4 @@
-/// Docling Heron layout detection on RGB pages (`caps: []`, zero `unsafe`).
+/// Docling Heron layout and TableFormer accurate table structure (`caps: []`, zero `unsafe`).
 Package {
     name: "marrow_vision"
     version: "0.3.10"
