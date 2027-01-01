@@ -234,6 +234,9 @@ fn onnx_sess_eval_cpu_node(
     static_env: view Map<str, OnnxTensor>,
     mut env: Map<str, OnnxTensor>,
     node: view OnnxNode,
+    mut ctx: marrow_core.Context,
+    mut ctx_env: Map<str, marrow_core.Tensor>,
+    mut resident: Map<str, bool>,
 ) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     // Seed temporary lookup view with any static_env entries referenced by node inputs.
     for ii in 0u64..node.inputs.len() {
@@ -244,7 +247,7 @@ fn onnx_sess_eval_cpu_node(
             }
         }
     }
-    onnx_eval_node_cpu(prog, inputs, mut env, node)?
+    onnx_eval_node_cpu(prog, inputs, mut env, node, mut ctx, mut ctx_env, mut resident, true)?
 }
 
 fn onnx_sess_run_graph(
@@ -256,6 +259,8 @@ fn onnx_sess_run_graph(
     let env = Map.new<str, OnnxTensor>()
     let dev_env = Map.new<str, marrow_core.Tensor>()
     let on_dev = Map.new<str, bool>()
+    let cpu_env = Map.new<str, marrow_core.Tensor>()
+    let cpu_resident = Map.new<str, bool>()
     let used_cpu = false
 
     for ni in 0u64..prog.nodes.len() {
@@ -265,7 +270,7 @@ fn onnx_sess_run_graph(
         let out_name = if !node.outputs.is_empty() { node.outputs[0u64].clone() } else { "" }
         if op == "Constant" {
             if allow_pin_const {
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 if env.get_view_str(out_name.clone()) is .Some(ct) {
                     sess.static_env.insert(out_name.clone(), clone_onnx_tensor(ct))
                 }
@@ -283,7 +288,7 @@ fn onnx_sess_run_graph(
                     onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, key)?
                 }
             }
-            onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+            onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
             on_dev.insert(out_name, false)
         } else if op == "Shape" {
             let .Some(xd) = onnx_sess_dims_any(sess.ctx, prog, inputs, env, sess.static_env, dev_env, on_dev, sess.dev_inits, node.inputs[0u64].clone())? else {
@@ -310,12 +315,12 @@ fn onnx_sess_run_graph(
                 dev_env.insert(out_name.clone(), tx)
                 on_dev.insert(out_name, true)
             } else if !is_on {
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             } else {
                 used_cpu = true
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, in0)?
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
         } else if op == "Relu" || op == "Sigmoid" || op == "Silu" || op == "Gelu" || op == "Tanh" || op == "Erf" || op == "Sqrt" {
@@ -324,7 +329,7 @@ fn onnx_sess_run_graph(
                           (op == "Sqrt") &&
                           (onnx_sess_lookup_cpu(env, sess.static_env, prog, inputs, in0.clone()) is .Some(mt) && mt.data.len() <= 16u64)
             if is_meta {
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             } else {
                 let ta = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, in0, allow_pin_const)?
@@ -352,7 +357,7 @@ fn onnx_sess_run_graph(
                 sess.static_env.get_view_str(in1.clone()).is_some()
             )
             if both_meta {
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             } else {
                 let ta = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, in0, allow_pin_const)?
@@ -392,7 +397,7 @@ fn onnx_sess_run_graph(
                 used_cpu = true
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, in0)?
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, in1)?
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
         } else if op == "Gemm" {
@@ -466,7 +471,7 @@ fn onnx_sess_run_graph(
                 for ii in 0u64..node.inputs.len() {
                     onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[ii].clone())?
                 }
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
         } else if op == "Transpose" {
@@ -489,7 +494,7 @@ fn onnx_sess_run_graph(
             let d0_opt = onnx_sess_dims_any(sess.ctx, prog, inputs, env, sess.static_env, dev_env, on_dev, sess.dev_inits, in0.clone())?
             let keep_cpu = !is_on && (op == "Identity" || (d0_opt is .Some(d0) && onnx_dims_numel(d0.view_of()) <= 16u64))
             if keep_cpu {
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             } else if op == "Identity" {
                 let tx = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, in0, allow_pin_const)?
@@ -522,7 +527,7 @@ fn onnx_sess_run_graph(
                 } else {
                     used_cpu = true
                     onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[0u64].clone())?
-                    onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                    onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                     on_dev.insert(out_name, false)
                 }
             }
@@ -551,7 +556,7 @@ fn onnx_sess_run_graph(
                 on_dev.insert(out_name, true)
             } else {
                 if is_on { used_cpu = true; onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, in0)? }
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
         } else if op == "Gather" {
@@ -606,7 +611,7 @@ fn onnx_sess_run_graph(
                 used_cpu = true
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, in0)?
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, in1)?
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
         } else if op == "ReduceMean" || op == "GlobalAveragePool" || op == "ReduceSum" {
@@ -654,7 +659,7 @@ fn onnx_sess_run_graph(
             if !handled_gpu {
                 used_cpu = true
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, in0)?
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
         } else if op == "Concat" {
@@ -673,7 +678,7 @@ fn onnx_sess_run_graph(
                 dev_env.insert(out_name.clone(), ty)
                 on_dev.insert(out_name, true)
             } else {
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
         } else if op == "Conv" {
@@ -751,7 +756,7 @@ fn onnx_sess_run_graph(
                 for ii in 0u64..node.inputs.len() {
                     onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[ii].clone())?
                 }
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
         } else if op == "Pow" {
@@ -769,7 +774,7 @@ fn onnx_sess_run_graph(
                 used_cpu = true
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[0u64].clone())?
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[1u64].clone())?
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
         } else if op == "BatchNormalization" {
@@ -802,7 +807,7 @@ fn onnx_sess_run_graph(
             if !handled {
                 used_cpu = true
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[0u64].clone())?
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
         } else if op == "ConvTranspose" {
@@ -857,7 +862,7 @@ fn onnx_sess_run_graph(
             } else {
                 used_cpu = true
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[0u64].clone())?
-                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
         } else {
@@ -869,7 +874,7 @@ fn onnx_sess_run_graph(
                     onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, key)?
                 }
             }
-            onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+            onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
             for oi in 0u64..node.outputs.len() {
                 if !node.outputs[oi].is_empty() { on_dev.insert(node.outputs[oi].clone(), false) }
             }
