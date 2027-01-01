@@ -79,6 +79,8 @@ pub struct Context {
     pub ctx_id: u64 = 0u64
     /// When true, skips host-synced `checked_classes` validation inside GPU embedding (used during CUDA Graph capture after checked warmup).
     pub skip_checked_classes: bool = false
+    /// Reused im2col workspace for CPU convolutions on this context.
+    pub conv_cols: Vec<f32> = Vec.new<f32>()
 }
 
 pub fn mix_ctx_id(seed: u64, salt: u64) -> u64 {
@@ -151,6 +153,7 @@ pub fn Context.new(seed: u64, meta_cap: u64, storage_cap: u64, tape_cap: u64) ->
         pending_external_frees: Vec.new<(u64, u64, Device)>(),
         rng: PhiloxState { seed: seed, offset: 0u64 },
         ctx_id: mix_ctx_id(seed, meta_cap ^ (storage_cap << 17u64) ^ (tape_cap << 33u64)),
+        conv_cols: Vec.new<f32>(),
     }
 }
 

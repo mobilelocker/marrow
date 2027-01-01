@@ -732,8 +732,11 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
                                 }
                             }
                         } else {
-                            let col = Vec.with_capacity<f32>(k_dim * hw_out)
-                            for _i in 0u64..(k_dim * hw_out) { col.push(0.0f32) }
+                            let need = k_dim * hw_out
+                            if ctx.conv_cols.len() < need {
+                                ctx.conv_cols = Vec.with_capacity<f32>(need)
+                                for _i in 0u64..need { ctx.conv_cols.push(0.0f32) }
+                            }
                             for bi in 0u64..n {
                                 let xb = x_off + bi * c_in * hw_in
                                 let ob = bi * c_out * hw_out
@@ -752,7 +755,7 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
                                                     let ih_base = x_c_base + ih.to_u64() * w_in
                                                     for ow in 0u64..w_out {
                                                         let iw = ow.to_i64() * stride_w + kx_off
-                                                        col[out_h_base + ow] = if iw >= 0i64 && iw < w_in.to_i64() {
+                                                        ctx.conv_cols[out_h_base + ow] = if iw >= 0i64 && iw < w_in.to_i64() {
                                                             x_data[ih_base + iw.to_u64()]
                                                         } else {
                                                             0.0f32
@@ -760,7 +763,7 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
                                                     }
                                                 } else {
                                                     for ow in 0u64..w_out {
-                                                        col[out_h_base + ow] = 0.0f32
+                                                        ctx.conv_cols[out_h_base + ow] = 0.0f32
                                                     }
                                                 }
                                             }
@@ -772,7 +775,7 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
                                     false, false,
                                     c_out, hw_out, k_dim,
                                     1.0f32, w_slice, k_dim,
-                                    col.view_of(), hw_out,
+                                    ctx.conv_cols.view_of(), hw_out,
                                     0.0f32, mut out_data[ob..(ob + c_out * hw_out)], hw_out,
                                 )
                                 if has_b {

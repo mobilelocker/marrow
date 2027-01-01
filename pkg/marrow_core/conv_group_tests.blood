@@ -1,0 +1,93 @@
+/// Grouped and depthwise convolution against a scalar reference.
+namespace marrow_core
+
+fn conv_ref(
+    input: [f32], weight: [f32], bias: [f32],
+    n: u64, c_in: u64, h_in: u64, w_in: u64, c_out: u64, kh: u64, kw: u64,
+    stride: i64, pad: i64, groups: u64,
+) -> Vec<f32> {
+    let h_out = ((h_in.to_i64() + 2i64 * pad - (kh.to_i64() - 1i64) - 1i64) / stride + 1i64).to_u64()
+    let w_out = ((w_in.to_i64() + 2i64 * pad - (kw.to_i64() - 1i64) - 1i64) / stride + 1i64).to_u64()
+    let cipg = c_in / groups
+    let copg = c_out / groups
+    let out = Vec.with_capacity<f32>(n * c_out * h_out * w_out)
+    for b in 0u64..n {
+        for oc in 0u64..c_out {
+            let g = oc / copg
+            for oh in 0u64..h_out {
+                for ow in 0u64..w_out {
+                    let acc = if bias.len() > oc { bias[oc] } else { 0.0f32 }
+                    for ic_rel in 0u64..cipg {
+                        let ic = g * cipg + ic_rel
+                        for ky in 0u64..kh {
+                            let ih = oh.to_i64() * stride - pad + ky.to_i64()
+                            if ih < 0i64 || ih >= h_in.to_i64() { continue }
+                            for kx in 0u64..kw {
+                                let iw = ow.to_i64() * stride - pad + kx.to_i64()
+                                if iw < 0i64 || iw >= w_in.to_i64() { continue }
+                                let xv = input[((b * c_in + ic) * h_in + ih.to_u64()) * w_in + iw.to_u64()]
+                                let wv = weight[((oc * cipg + ic_rel) * kh + ky) * kw + kx]
+                                acc = acc + xv * wv
+                            }
+                        }
+                    }
+                    out.push(acc)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fill_seq(n: u64, scale: f32) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for i in 0u64..n { v.push(((i % 11u64).to_f32() - 5.0f32) * scale) }
+    v
+}
+
+test "depthwise 3x3 conv matches the scalar kernel within 1e-5" {
+    provide { Backend.CpuSimd } {
+        try {
+            let ctx = Context.default(1u64)
+            let x = fill_seq(1u64 * 4u64 * 6u64 * 9u64, 0.1f32)
+            let w = fill_seq(4u64 * 1u64 * 3u64 * 3u64, 0.05f32)
+            let bias = fill_seq(4u64, 0.02f32)
+            let xt = ctx.from_f32_slice(x.view_of(), [1u64, 4u64, 6u64, 9u64], false)?
+            let wt = ctx.from_f32_slice(w.view_of(), [4u64, 1u64, 3u64, 3u64], false)?
+            let bt = ctx.from_f32_slice(bias.view_of(), [4u64], false)?
+            let yt = ctx.conv2d(xt, wt, .Some(bt), 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 4i64)?
+            let got = ctx.to_f32_vec(yt)?
+            let want = conv_ref(x.view_of(), w.view_of(), bias.view_of(), 1u64, 4u64, 6u64, 9u64, 4u64, 3u64, 3u64, 1i64, 1i64, 4u64)
+            assert(got.len() == want.len())
+            for i in 0u64..got.len() {
+                assert(std.f32.abs(got[i] - want[i]) < 1.0e-5f32)
+            }
+        } catch { _ => assert(false) }
+    }
+}
+
+test "groups 2 conv matches the scalar kernel within 1e-5" {
+    provide { Backend.CpuSimd } {
+        try {
+            let ctx = Context.default(2u64)
+            let x = fill_seq(1u64 * 4u64 * 5u64 * 7u64, 0.07f32)
+            let w = fill_seq(6u64 * 2u64 * 3u64 * 3u64, 0.04f32)
+            let bias = fill_seq(6u64, 0.01f32)
+            let xt = ctx.from_f32_slice(x.view_of(), [1u64, 4u64, 5u64, 7u64], false)?
+            let wt = ctx.from_f32_slice(w.view_of(), [6u64, 2u64, 3u64, 3u64], false)?
+            let bt = ctx.from_f32_slice(bias.view_of(), [6u64], false)?
+            let yt = ctx.conv2d(xt, wt, .Some(bt), 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 2i64)?
+            let got = ctx.to_f32_vec(yt)?
+            let want = conv_ref(x.view_of(), w.view_of(), bias.view_of(), 1u64, 4u64, 5u64, 7u64, 6u64, 3u64, 3u64, 1i64, 1i64, 2u64)
+            assert(got.len() == want.len())
+            for i in 0u64..got.len() {
+                assert(std.f32.abs(got[i] - want[i]) < 1.0e-5f32)
+            }
+            let yt2 = ctx.conv2d(xt, wt, .Some(bt), 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 2i64)?
+            let got2 = ctx.to_f32_vec(yt2)?
+            for i in 0u64..got2.len() {
+                assert(std.f32.abs(got2[i] - want[i]) < 1.0e-5f32)
+            }
+        } catch { _ => assert(false) }
+    }
+}
