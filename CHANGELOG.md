@@ -4,6 +4,7 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+- Export CUDA free and total bytes, the driver version, and the training allocator peak so hosts can read those numbers without `nvidia-smi`.
 - Keep ONNX `Constant`, `Shape`, `ConstantOfShape` and `Range` on the host without downloading activation tensors that a later device op still needs.
 - Keep ONNX `ConvTranspose`, `BatchNormalization`, `AveragePool`, `Resize`, `HardSwish`, `HardSigmoid`, `Clip` and `Pow` on the CUDA device path in `OnnxDeviceSession` and `run_onnx_device` when the existing kernels match the node attributes.
 - Run ONNX `ConvTranspose` on CPU through `Context.convolution(..., transposed: true)`, including strides, dilations, groups, symmetric pads and `output_padding`. Asymmetric pads return `UnsupportedOp`. This covers PaddleOCR PP-OCRv4 detection graphs that use pads `[0,0,0,0]`.

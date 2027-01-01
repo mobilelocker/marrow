@@ -166,7 +166,7 @@ def check_cuda_smem_barriers() -> list[str]:
 def check_gpu_shim_guards() -> list[str]:
     errs: list[str] = []
     cuda_shim = (REPO_ROOT / "pkg/marrow_cuda/cuda_shim.c").read_text(encoding="utf-8")
-    for needle in ("g->dtype_mode >= 1", "CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT", "min_dim >= 64ULL", '#include "cuda_kv_decode.h"'):
+    for needle in ("g->dtype_mode >= 1", "CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT", "min_dim >= 64ULL", '#include "cuda_kv_decode.h"', "marrow_cuda_mem_info", "marrow_cuda_driver_version", "marrow_cuda_train_peak_bytes", "cuDriverGetVersion"):
         if needle not in cuda_shim:
             errs.append(f"pkg/marrow_cuda/cuda_shim.c missing guard: {needle}")
 

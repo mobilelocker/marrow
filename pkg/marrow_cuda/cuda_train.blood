@@ -6,6 +6,7 @@ pub extern service CudaTrainSys {
     fn alloc(bytes: u64, mut out_ptr: u64) -> i32 = "marrow_cuda_train_alloc"
     fn free(ptr: u64) = "marrow_cuda_train_free"
     fn live_allocs() -> u64 = "marrow_cuda_train_live_allocs"
+    fn peak_bytes() -> u64 = "marrow_cuda_train_peak_bytes"
     fn empty_cache() = "marrow_cuda_train_empty_cache"
     fn pool_bytes() -> u64 = "marrow_cuda_train_pool_bytes"
     fn graph_begin() -> i32 = "marrow_cuda_train_graph_begin"

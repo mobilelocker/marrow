@@ -114,6 +114,7 @@ static CUresult (*p_cuDeviceGet)(CUdevice*, int) = NULL;
 static CUresult (*p_cuDeviceGetAttribute)(int*, int, CUdevice) = NULL;
 static CUresult (*p_cuDeviceTotalMem_v2)(size_t*, CUdevice) = NULL;
 static CUresult (*p_cuMemGetInfo_v2)(size_t*, size_t*) = NULL;
+static CUresult (*p_cuDriverGetVersion)(int*) = NULL;
 static CUresult (*p_cuDevicePrimaryCtxRetain)(CUcontext*, CUdevice) = NULL;
 static CUresult (*p_cuCtxSetCurrent)(CUcontext) = NULL;
 static CUresult (*p_cuMemAlloc_v2)(CUdeviceptr*, size_t) = NULL;
@@ -310,6 +311,7 @@ MARROW_API int32_t marrow_cuda_init(void) {
     p_cuDeviceGetAttribute = shim_dlsym(cu_mod, "cuDeviceGetAttribute");
     p_cuDeviceTotalMem_v2 = shim_dlsym(cu_mod, "cuDeviceTotalMem_v2");
     p_cuMemGetInfo_v2 = shim_dlsym(cu_mod, "cuMemGetInfo_v2");
+    p_cuDriverGetVersion = shim_dlsym(cu_mod, "cuDriverGetVersion");
     p_cuDevicePrimaryCtxRetain = shim_dlsym(cu_mod, "cuDevicePrimaryCtxRetain");
     p_cuCtxSetCurrent = shim_dlsym(cu_mod, "cuCtxSetCurrent");
     p_cuMemAlloc_v2 = shim_dlsym(cu_mod, "cuMemAlloc_v2");
@@ -418,6 +420,30 @@ MARROW_API int32_t marrow_cuda_device_info(int32_t* out_major, int32_t* out_mino
     if (out_major) *out_major = major;
     if (out_minor) *out_minor = minor;
     if (out_vram_mb) *out_vram_mb = (uint64_t)(mem / (1024u * 1024u));
+    return 0;
+}
+
+MARROW_API int32_t marrow_cuda_mem_info(uint64_t* out_free_bytes, uint64_t* out_total_bytes) {
+    int32_t rc = marrow_cuda_init();
+    if (rc != 0) return rc;
+    if (!p_cuMemGetInfo_v2) return 18;
+    size_t free_b = 0;
+    size_t total_b = 0;
+    CUresult cr = p_cuMemGetInfo_v2(&free_b, &total_b);
+    if (cr != 0) return (int32_t)cr;
+    if (out_free_bytes) *out_free_bytes = (uint64_t)free_b;
+    if (out_total_bytes) *out_total_bytes = (uint64_t)total_b;
+    return 0;
+}
+
+MARROW_API int32_t marrow_cuda_driver_version(int32_t* out_version) {
+    int32_t rc = marrow_cuda_init();
+    if (rc != 0) return rc;
+    if (!p_cuDriverGetVersion) return 18;
+    int version = 0;
+    CUresult cr = p_cuDriverGetVersion(&version);
+    if (cr != 0) return (int32_t)cr;
+    if (out_version) *out_version = (int32_t)version;
     return 0;
 }
 
@@ -4135,6 +4161,10 @@ MARROW_API void marrow_cuda_train_free(uint64_t ptr) {
 
 MARROW_API uint64_t marrow_cuda_train_live_allocs(void) {
     return g_train.live_allocs;
+}
+
+MARROW_API uint64_t marrow_cuda_train_peak_bytes(void) {
+    return g_train.peak_bytes;
 }
 
 MARROW_API int32_t marrow_cuda_train_h2d_f32(uint64_t dst, const float* src, uint64_t numel) {
