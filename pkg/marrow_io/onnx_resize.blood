@@ -57,7 +57,7 @@ fn onnx_mix(a: f32, b: f32, w: f32) -> f32 {
 fn onnx_resize(
     env: view Map<str, OnnxTensor>, prog: view OnnxProgram, inputs: [OnnxTensor],
     node: view OnnxNode, name: str,
-) -> OnnxTensor fails { marrow_core.MarrowError } {
+) -> OnnxTensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else {
         fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX Resize missing input" }
     }
@@ -119,21 +119,26 @@ fn onnx_resize(
     }
     let ys = onnx_sample_axis(x.dims[2], dims[2], ratios[2], mode, transform, nearest)?
     let xs = onnx_sample_axis(x.dims[3], dims[3], ratios[3], mode, transform, nearest)?
-    let data = Vec.with_capacity<f32>(total)
-    let w = x.dims[3]
-    for plane in 0u64..(dims[0] * dims[1]) {
-        let base = plane * w * x.dims[2]
-        for i in 0u64..ys.len() {
-            let top = base + ys[i].lo * w
-            let bot = base + ys[i].hi * w
-            for j in 0u64..xs.len() {
-                let l = xs[j].lo
-                let r = xs[j].hi
-                let a = onnx_mix(x.data[top + l], x.data[top + r], xs[j].weight)
-                let b = onnx_mix(x.data[bot + l], x.data[bot + r], xs[j].weight)
-                data.push(onnx_mix(a, b, ys[i].weight))
-            }
-        }
+    let data = Vec.filled<f32>(total, 0.0f32)
+    let y_lo = Vec.with_capacity<i64>(ys.len())
+    let y_hi = Vec.with_capacity<i64>(ys.len())
+    let y_w = Vec.with_capacity<f32>(ys.len())
+    for i in 0u64..ys.len() {
+        y_lo.push(ys[i].lo.to_i64())
+        y_hi.push(ys[i].hi.to_i64())
+        y_w.push(ys[i].weight)
     }
+    let x_lo = Vec.with_capacity<i64>(xs.len())
+    let x_hi = Vec.with_capacity<i64>(xs.len())
+    let x_w = Vec.with_capacity<f32>(xs.len())
+    for j in 0u64..xs.len() {
+        x_lo.push(xs[j].lo.to_i64())
+        x_hi.push(xs[j].hi.to_i64())
+        x_w.push(xs[j].weight)
+    }
+    marrow_core.Backend.resize_nchw_f32(
+        x.data.view_of(), mut data.view_of_mut(), dims[0] * dims[1], x.dims[2], x.dims[3], dims[2], dims[3],
+        y_lo.view_of(), y_hi.view_of(), y_w.view_of(), x_lo.view_of(), x_hi.view_of(), x_w.view_of(),
+    )
     OnnxTensor { name: name.clone(), dims: move dims, data: move data }
 }

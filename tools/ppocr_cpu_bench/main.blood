@@ -1,6 +1,12 @@
 /// Time a synthetic PP-OCRv4-sized detection graph on the CPU ONNX path.
 namespace ppocr_cpu_bench
 
+fn positive_var(name: str, n: u64) -> marrow_io.OnnxTensor {
+    let t = fill_tensor(name, [n], 3u64)
+    for i in 0u64..t.data.len() { t.data[i] = std.f32.abs(t.data[i]) + 0.5f32 }
+    t
+}
+
 fn fill_tensor(name: str, dims: [u64], seed: u64) -> marrow_io.OnnxTensor {
     let n = 1u64
     for i in 0u64..dims.len() { n = n * dims[i] }
@@ -41,7 +47,13 @@ fn build_graph() -> (marrow_io.OnnxProgram, marrow_io.OnnxTensor) {
     let inits = Map.new<str, marrow_io.OnnxTensor>()
     // 1888x736 page, then a stride-2 stem so later maps stay close to PP-OCR detection sizes.
     inits.insert("stem_w", fill_tensor("stem_w", [8u64, 3u64, 3u64, 3u64], 1u64))
-    add_node(mut nodes, "Conv", ["x", "stem_w"], "stem", conv_attrs(2i64, 1i64, 1i64).view_of())
+    inits.insert("stem_scale", fill_tensor("stem_scale", [8u64], 11u64))
+    inits.insert("stem_bias", fill_tensor("stem_bias", [8u64], 12u64))
+    inits.insert("stem_mean", fill_tensor("stem_mean", [8u64], 13u64))
+    inits.insert("stem_var", positive_var("stem_var", 8u64))
+    add_node(mut nodes, "Conv", ["x", "stem_w"], "stem_conv", conv_attrs(2i64, 1i64, 1i64).view_of())
+    add_node(mut nodes, "BatchNormalization", ["stem_conv", "stem_scale", "stem_bias", "stem_mean", "stem_var"], "stem_bn", [])
+    add_node(mut nodes, "HardSigmoid", ["stem_bn"], "stem", [])
     let prev = "stem"
     let channels = 8u64
     let convs = 1u64
@@ -86,7 +98,21 @@ fn build_graph() -> (marrow_io.OnnxProgram, marrow_io.OnnxTensor) {
     up_attrs.push(marrow_io.OnnxAttr { name: "strides", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: [2i64, 2i64], has_i: false, has_f: false })
     up_attrs.push(marrow_io.OnnxAttr { name: "pads", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: [0i64, 0i64, 0i64, 0i64], has_i: false, has_f: false })
     add_node(mut nodes, "ConvTranspose", [prev.clone(), "up1_w"], "up1", up_attrs.view_of())
-    add_node(mut nodes, "ConvTranspose", ["up1", "up2_w"], "prob", up_attrs.view_of())
+    add_node(mut nodes, "ConvTranspose", ["up1", "up2_w"], "prob_raw", up_attrs.view_of())
+    add_node(mut nodes, "HardSigmoid", ["prob_raw"], "prob_act", [])
+    let resize_attrs = Vec.new<marrow_io.OnnxAttr>()
+    resize_attrs.push(marrow_io.OnnxAttr { name: "mode", s_val: "nearest", i_val: 0i64, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: false, has_f: false })
+    resize_attrs.push(marrow_io.OnnxAttr { name: "coordinate_transformation_mode", s_val: "asymmetric", i_val: 0i64, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: false, has_f: false })
+    resize_attrs.push(marrow_io.OnnxAttr { name: "nearest_mode", s_val: "floor", i_val: 0i64, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: false, has_f: false })
+    inits.insert("resize_scales", fill_tensor("resize_scales", [4u64], 15u64))
+    // Keep the probability map size unchanged so Resize still walks every output pixel.
+    let scales = fill_tensor("resize_scales", [4u64], 15u64)
+    scales.data[0] = 1.0f32
+    scales.data[1] = 1.0f32
+    scales.data[2] = 1.0f32
+    scales.data[3] = 1.0f32
+    inits.insert("resize_scales", scales)
+    add_node(mut nodes, "Resize", ["prob_act", "", "resize_scales"], "prob", resize_attrs.view_of())
     let prog = marrow_io.OnnxProgram {
         ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["prob"],
         initializers: move inits, i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
@@ -96,10 +122,39 @@ fn build_graph() -> (marrow_io.OnnxProgram, marrow_io.OnnxTensor) {
     (move prog, move input)
 }
 
-fn run_bench() -> u8 needs { std.sys.Stdio, marrow_core.Backend } {
-    let (prog, input) = build_graph()
+fn build_rec_graph() -> (marrow_io.OnnxProgram, marrow_io.OnnxTensor) {
+    let nodes = Vec.new<marrow_io.OnnxNode>()
+    let inits = Map.new<str, marrow_io.OnnxTensor>()
+    inits.insert("c1w", fill_tensor("c1w", [16u64, 3u64, 3u64, 3u64], 21u64))
+    inits.insert("c1s", fill_tensor("c1s", [16u64], 22u64))
+    inits.insert("c1b", fill_tensor("c1b", [16u64], 23u64))
+    inits.insert("c1m", fill_tensor("c1m", [16u64], 24u64))
+    inits.insert("c1v", positive_var("c1v", 16u64))
+    inits.insert("c2w", fill_tensor("c2w", [32u64, 16u64, 3u64, 3u64], 26u64))
+    inits.insert("fcw", fill_tensor("fcw", [32u64, 64u64], 27u64))
+    add_node(mut nodes, "Conv", ["x", "c1w"], "c1", conv_attrs(2i64, 1i64, 1i64).view_of())
+    add_node(mut nodes, "BatchNormalization", ["c1", "c1s", "c1b", "c1m", "c1v"], "c1bn", [])
+    add_node(mut nodes, "HardSwish", ["c1bn"], "c1act", [])
+    add_node(mut nodes, "Conv", ["c1act", "c2w"], "c2", conv_attrs(2i64, 1i64, 1i64).view_of())
+    add_node(mut nodes, "HardSwish", ["c2"], "c2act", [])
+    add_node(mut nodes, "Mul", ["c2act", "c2act"], "c2mul", [])
+    add_node(mut nodes, "GlobalAveragePool", ["c2mul"], "gap", [])
+    let flat = Vec.new<marrow_io.OnnxAttr>()
+    flat.push(marrow_io.OnnxAttr { name: "axis", s_val: "", i_val: 1i64, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: true, has_f: false })
+    add_node(mut nodes, "Flatten", ["gap"], "flat", flat.view_of())
+    add_node(mut nodes, "MatMul", ["flat", "fcw"], "logits", [])
+    let prog = marrow_io.OnnxProgram {
+        ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["logits"],
+        initializers: move inits, i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
+    }
+    let input = fill_tensor("x", [16u64, 3u64, 48u64, 320u64], 8u64)
+    (move prog, move input)
+}
+
+fn run_bench(rec: bool) -> u8 needs { std.sys.Stdio, marrow_core.Backend } {
+    let (prog, input) = if rec { build_rec_graph() } else { build_graph() }
     let t0 = std.perf.now_ns()
-    let outs = marrow_io.run_onnx_f32(prog, [input]) catch {
+    let (outs, times) = marrow_io.run_onnx_f32_profile(prog, [input]) catch {
         _ => {
             std.sys.Stdio.write_out("ppocr_cpu_bench failed\n") catch { _ => {} }
             return 1u8
@@ -115,18 +170,26 @@ fn run_bench() -> u8 needs { std.sys.Stdio, marrow_core.Backend } {
     let sum_text = ""
     std.text.push_f64(mut ms_text, ms, 3u8)
     std.text.push_f64(mut sum_text, checksum, 4u8)
-    std.sys.Stdio.write_out("ppocr_cpu_bench ms=${ms_text} checksum=${sum_text}\n") catch { _ => {} }
+    let tag = if rec { "rec" } else { "det" }
+    std.sys.Stdio.write_out("ppocr_cpu_bench ${tag} ms=${ms_text} checksum=${sum_text}\n") catch { _ => {} }
+    for i in 0u64..times.len() {
+        let row_ms = ""
+        std.text.push_f64(mut row_ms, times[i].ms, 3u8)
+        std.sys.Stdio.write_out("op ${times[i].op} calls=${times[i].calls} ms=${row_ms}\n") catch { _ => {} }
+    }
     0u8
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
     let threads = 1u64
+    let rec = false
     if args.len() > 0u64 {
         threads = std.text.parse_u64(args[0u64]) catch { _ => 1u64 }
     }
+    if args.len() > 1u64 && args[1u64] == "rec" { rec = true }
     if threads <= 1u64 {
-        return provide { marrow_core.Backend.CpuSimd } { run_bench() }
+        return provide { marrow_core.Backend.CpuSimd } { run_bench(rec) }
     }
-    provide { std.tasks.PoolTasks, marrow_cpu_mt.CpuMt } { run_bench() }
+    provide { std.tasks.PoolTasks, marrow_cpu_mt.CpuMt } { run_bench(rec) }
 }

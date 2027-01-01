@@ -334,7 +334,7 @@ pub fn gemm_f32_mt(
         return ()
     }
 
-    if m < 12u64 && (n * k) >= 32768u64 && !trans_a && !trans_b {
+    if (n * k) >= 32768u64 && !trans_a && !trans_b {
         let workers = std.tasks.Tasks.width()
         if workers <= 1u64 {
             provide { marrow_core.Backend.CpuSimd } {
@@ -1405,6 +1405,130 @@ pub fn quant_gemm_q4_groupwise_f32_mt(
     }
 }
 
+fn cpu_mt_chunk(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let workers = std.tasks.Tasks.width()
+    if workers <= 1u64 || n < marrow_core.CPU_PAR_MIN { return n }
+    let chunk = (n + workers - 1u64) / workers
+    if chunk == 0u64 { 1u64 } else { chunk }
+}
+
+fn cpu_mt_copy(src: [f32], mut dst: [f32]) needs { std.tasks.Tasks } {
+    let n = dst.len()
+    if n < marrow_core.CPU_PAR_MIN || std.tasks.Tasks.width() <= 1u64 {
+        marrow_core.cpu_copy_f32(src, mut dst)
+        return ()
+    }
+    let chunk = cpu_mt_chunk(n)
+    std.tasks.par_for_chunks_mut(mut dst, chunk, |ci: u64, mut part: [f32]| {
+        let s0 = ci * chunk
+        marrow_core.cpu_copy_f32(src[s0..(s0 + part.len())], mut part)
+    })
+}
+
+fn cpu_mt_binary(kind: u8, lhs: [f32], rhs: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
+    let n = out.len()
+    if n < marrow_core.CPU_PAR_MIN || std.tasks.Tasks.width() <= 1u64 {
+        marrow_core.cpu_binary_f32(kind, lhs, rhs, mut out)
+        return ()
+    }
+    let chunk = cpu_mt_chunk(n)
+    std.tasks.par_for_chunks_mut(mut out, chunk, |ci: u64, mut dst: [f32]| {
+        let s0 = ci * chunk
+        marrow_core.cpu_binary_f32(kind, lhs[s0..(s0 + dst.len())], rhs[s0..(s0 + dst.len())], mut dst)
+    })
+}
+
+fn cpu_mt_channel(kind: u8, input: [f32], channel: [f32], mut out: [f32], batch: u64, channels: u64, hw: u64) needs { std.tasks.Tasks } {
+    if out.len() < marrow_core.CPU_PAR_MIN || std.tasks.Tasks.width() <= 1u64 || hw == 0u64 {
+        marrow_core.cpu_channel_f32(kind, input, channel, mut out, batch, channels, hw)
+        return ()
+    }
+    let planes = batch * channels
+    let chunk = cpu_mt_chunk(planes)
+    std.tasks.par_for_chunks_mut(mut out, chunk * hw, |ci: u64, mut dst: [f32]| {
+        let p0 = ci * chunk
+        let count = dst.len() / hw
+        for p in 0u64..count {
+            let c = (p0 + p) % channels
+            marrow_core.cpu_channel_f32(kind, input[(p0 + p) * hw..((p0 + p + 1u64) * hw)], channel[c..(c + 1u64)], mut dst[p * hw..((p + 1u64) * hw)], 1u64, 1u64, hw)
+        }
+    })
+}
+
+fn cpu_mt_unary(kind: u8, alpha: f32, beta: f32, input: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
+    let n = out.len()
+    if n < marrow_core.CPU_PAR_MIN || std.tasks.Tasks.width() <= 1u64 {
+        marrow_core.cpu_unary_f32(kind, alpha, beta, input, mut out)
+        return ()
+    }
+    let chunk = cpu_mt_chunk(n)
+    std.tasks.par_for_chunks_mut(mut out, chunk, |ci: u64, mut dst: [f32]| {
+        let s0 = ci * chunk
+        marrow_core.cpu_unary_f32(kind, alpha, beta, input[s0..(s0 + dst.len())], mut dst)
+    })
+}
+
+fn cpu_mt_batchnorm(
+    input: [f32], scale: [f32], bias: [f32], mean: [f32], variance: [f32], eps: f32,
+    batch: u64, channels: u64, hw: u64, mut out: [f32],
+) needs { std.tasks.Tasks } {
+    if out.len() < marrow_core.CPU_PAR_MIN || std.tasks.Tasks.width() <= 1u64 || hw == 0u64 {
+        marrow_core.cpu_batchnorm_f32(input, scale, bias, mean, variance, eps, batch, channels, hw, mut out)
+        return ()
+    }
+    let planes = batch * channels
+    let chunk = cpu_mt_chunk(planes)
+    std.tasks.par_for_chunks_mut(mut out, chunk * hw, |ci: u64, mut dst: [f32]| {
+        let p0 = ci * chunk
+        let count = dst.len() / hw
+        for p in 0u64..count {
+            let c = (p0 + p) % channels
+            marrow_core.cpu_batchnorm_f32(
+                input[(p0 + p) * hw..((p0 + p + 1u64) * hw)],
+                scale[c..(c + 1u64)], bias[c..(c + 1u64)], mean[c..(c + 1u64)], variance[c..(c + 1u64)],
+                eps, 1u64, 1u64, hw, mut dst[p * hw..((p + 1u64) * hw)],
+            )
+        }
+    })
+}
+
+fn cpu_mt_im2col(
+    input: [f32], mut cols: [f32],
+    c_in: u64, h_in: u64, w_in: u64, h_out: u64, w_out: u64,
+    kh: u64, kw: u64, stride_h: i64, stride_w: i64, pad_h: i64, pad_w: i64, dil_h: i64, dil_w: i64,
+) needs { std.tasks.Tasks } {
+    let rows = c_in * kh * kw
+    let hw = h_out * w_out
+    if cols.len() < marrow_core.CPU_PAR_MIN || std.tasks.Tasks.width() <= 1u64 || hw == 0u64 {
+        marrow_core.cpu_im2col_f32(input, mut cols, c_in, h_in, w_in, h_out, w_out, kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, 0u64, rows)
+        return ()
+    }
+    let chunk = cpu_mt_chunk(rows)
+    std.tasks.par_for_chunks_mut(mut cols, chunk * hw, |ci: u64, mut dst: [f32]| {
+        let r0 = ci * chunk
+        let r1 = r0 + dst.len() / hw
+        marrow_core.cpu_im2col_f32(input, mut dst, c_in, h_in, w_in, h_out, w_out, kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, r0, r1)
+    })
+}
+
+fn cpu_mt_resize(
+    input: [f32], mut out: [f32],
+    planes: u64, in_h: u64, in_w: u64, out_h: u64, out_w: u64,
+    y_lo: [i64], y_hi: [i64], y_w: [f32], x_lo: [i64], x_hi: [i64], x_w: [f32],
+) needs { std.tasks.Tasks } {
+    if out.len() < marrow_core.CPU_PAR_MIN || std.tasks.Tasks.width() <= 1u64 || out_h * out_w == 0u64 {
+        marrow_core.cpu_resize_nchw_f32(input, mut out, planes, in_h, in_w, out_h, out_w, y_lo, y_hi, y_w, x_lo, x_hi, x_w, 0u64, planes)
+        return ()
+    }
+    let plane = out_h * out_w
+    let chunk = cpu_mt_chunk(planes)
+    std.tasks.par_for_chunks_mut(mut out, chunk * plane, |ci: u64, mut dst: [f32]| {
+        let p0 = ci * chunk
+        let p1 = p0 + dst.len() / plane
+        marrow_core.cpu_resize_nchw_f32(input, mut dst, planes, in_h, in_w, out_h, out_w, y_lo, y_hi, y_w, x_lo, x_hi, x_w, p0, p1)
+    })
+}
+
 pub layer CpuMt: marrow_core.Backend needs { std.tasks.Tasks } {
     fn add_f32(lhs: [f32], rhs: [f32], mut out: [f32]) {
         let n = out.len()
@@ -1676,6 +1800,27 @@ pub layer CpuMt: marrow_core.Backend needs { std.tasks.Tasks } {
     }
     fn conv2d_f32(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]) {
         conv2d_f32_mt(input, weight, bias, cfg_ints, mut out)
+    }
+    fn copy_f32(src: [f32], mut dst: [f32]) {
+        cpu_mt_copy(src, mut dst)
+    }
+    fn binary_f32(kind: u8, lhs: [f32], rhs: [f32], mut out: [f32]) {
+        cpu_mt_binary(kind, lhs, rhs, mut out)
+    }
+    fn channel_f32(kind: u8, input: [f32], channel: [f32], mut out: [f32], batch: u64, channels: u64, hw: u64) {
+        cpu_mt_channel(kind, input, channel, mut out, batch, channels, hw)
+    }
+    fn unary_f32(kind: u8, alpha: f32, beta: f32, input: [f32], mut out: [f32]) {
+        cpu_mt_unary(kind, alpha, beta, input, mut out)
+    }
+    fn batchnorm_f32(input: [f32], scale: [f32], bias: [f32], mean: [f32], variance: [f32], eps: f32, batch: u64, channels: u64, hw: u64, mut out: [f32]) {
+        cpu_mt_batchnorm(input, scale, bias, mean, variance, eps, batch, channels, hw, mut out)
+    }
+    fn im2col_f32(input: [f32], mut cols: [f32], c_in: u64, h_in: u64, w_in: u64, h_out: u64, w_out: u64, kh: u64, kw: u64, stride_h: i64, stride_w: i64, pad_h: i64, pad_w: i64, dil_h: i64, dil_w: i64) {
+        cpu_mt_im2col(input, mut cols, c_in, h_in, w_in, h_out, w_out, kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w)
+    }
+    fn resize_nchw_f32(input: [f32], mut out: [f32], planes: u64, in_h: u64, in_w: u64, out_h: u64, out_w: u64, y_lo: [i64], y_hi: [i64], y_w: [f32], x_lo: [i64], x_hi: [i64], x_w: [f32]) {
+        cpu_mt_resize(input, mut out, planes, in_h, in_w, out_h, out_w, y_lo, y_hi, y_w, x_lo, x_hi, x_w)
     }
     fn dev_alloc(device: marrow_core.Device, _byte_len: u64) -> Result<u64, marrow_core.MarrowError> {
         .Err(marrow_core.MarrowError.UnsupportedOp { name: "dev_alloc unsupported on CpuMt (${std.text.show(device)})" })

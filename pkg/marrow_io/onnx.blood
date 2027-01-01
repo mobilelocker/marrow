@@ -558,12 +558,12 @@ fn onnx_shape_to_u64(dims: [u64]) -> Vec<u64> {
     out
 }
 
-fn onnx_tensor_from_ctx(ctx: view marrow_core.Context, name: str, t: marrow_core.Tensor) -> OnnxTensor fails { marrow_core.MarrowError } {
+fn onnx_tensor_from_ctx(ctx: view marrow_core.Context, name: str, t: marrow_core.Tensor) -> OnnxTensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let rk = meta.rank.to_u64()
     let dims = Vec.with_capacity<u64>(rk)
     for ax in 0u64..rk { dims.push(meta.shape[ax]) }
-    let data = ctx.to_f32_vec(t)?
+    let data = ctx.to_f32_vec_backend(t)?
     OnnxTensor { name: name.clone(), dims: move dims, data: move data }
 }
 
@@ -577,7 +577,7 @@ fn onnx_cpu_sync_name(
     ctx_env: view Map<str, marrow_core.Tensor>,
     resident: view Map<str, bool>,
     name: str,
-) fails { marrow_core.MarrowError } {
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     if name.is_empty() || env.get_view_str(name.clone()).is_some() { return () }
     if !onnx_cpu_resident(resident, name.clone()) { return () }
     let t = ctx_env.get(name.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing cached tensor ${name}" } }
@@ -590,7 +590,7 @@ fn onnx_cpu_sync_inputs(
     ctx_env: view Map<str, marrow_core.Tensor>,
     resident: view Map<str, bool>,
     node: view OnnxNode,
-) fails { marrow_core.MarrowError } {
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     for ii in 0u64..node.inputs.len() {
         onnx_cpu_sync_name(ctx, mut env, ctx_env, resident, node.inputs[ii].clone())?
     }
@@ -632,7 +632,7 @@ fn onnx_cpu_publish(
     name: str,
     t: marrow_core.Tensor,
     keep_host: bool,
-) fails { marrow_core.MarrowError } {
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     if name.is_empty() { return () }
     ctx_env.insert(name.clone(), t)
     resident.insert(name.clone(), true)
@@ -664,7 +664,7 @@ fn onnx_binary_f32(op: str, x: f32, y: f32) -> f32 {
     else { x * y }
 }
 
-fn onnx_compute_broadcast_f32(a: view OnnxTensor, b: view OnnxTensor, op: str) -> OnnxTensor fails { marrow_core.MarrowError } {
+fn onnx_compute_broadcast_f32(a: view OnnxTensor, b: view OnnxTensor, op: str) -> OnnxTensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let ar = a.dims.len()
     let br = b.dims.len()
     let orank = if ar > br { ar } else { br }
@@ -700,15 +700,15 @@ fn onnx_compute_broadcast_f32(a: view OnnxTensor, b: view OnnxTensor, op: str) -
     if sa != a.data.len() || sb != b.data.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX ${op} data length mismatch" }
     }
-    let out_d = Vec.with_capacity<f32>(total)
-    for _i in 0u64..total { out_d.push(0.0f32) }
+    let out_d = Vec.filled<f32>(total, 0.0f32)
     // Equal shapes use one contiguous SIMD pass. Add, Mul and Div stay exact for finite values.
     if sa == total && sb == total && (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
-        onnx_simd_equal_f32(a.data.view_of(), b.data.view_of(), mut out_d.view_of_mut(), op)
+        let kind = if op == "Add" { 0u8 } else if op == "Sub" { 1u8 } else if op == "Div" { 3u8 } else { 2u8 }
+        marrow_core.Backend.binary_f32(kind, a.data.view_of(), b.data.view_of(), mut out_d.view_of_mut())
         return OnnxTensor { name: "", dims: move dims, data: move out_d }
     }
     // A scalar or NCHW channel vector keeps the broadcast and vectorizes the inner span.
-    if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") && onnx_simd_broadcast_f32(a, b, mut out_d, dims.view_of(), op) {
+    if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") && onnx_backend_broadcast_f32(a, b, mut out_d, dims.view_of(), op) {
         return OnnxTensor { name: "", dims: move dims, data: move out_d }
     }
     // Equal shapes, scalars and trailing bias vectors need no coordinate decomposition.
@@ -777,6 +777,26 @@ fn onnx_simd_span_f32(src: [f32], src_off: u64, scale: f32, mut out: [f32], out_
         out[out_off + i] = onnx_binary_f32(op, src[src_off + i], scale)
         i += 1u64
     }
+}
+
+fn onnx_backend_broadcast_f32(a: view OnnxTensor, b: view OnnxTensor, mut out: Vec<f32>, dims: [u64], op: str) -> bool needs { marrow_core.Backend } {
+    let kind = if op == "Add" { 0u8 } else if op == "Sub" { 1u8 } else if op == "Div" { 3u8 } else { 2u8 }
+    let out_len = out.len()
+    if b.data.len() == 1u64 && a.data.len() == out_len {
+        let channel = Vec.new<f32>()
+        channel.push(b.data[0])
+        marrow_core.Backend.channel_f32(kind, a.data.view_of(), channel.view_of(), mut out.view_of_mut(), 1u64, 1u64, out_len)
+        return true
+    }
+    if a.dims.len() != 4u64 || dims.len() != 4u64 { return false }
+    let channels = a.dims[1]
+    let hw = a.dims[2] * a.dims[3]
+    let channel_vec = (b.dims.len() == 1u64 && b.dims[0] == channels) ||
+        (b.dims.len() == 4u64 && b.dims[0] == 1u64 && b.dims[1] == channels && b.dims[2] == 1u64 && b.dims[3] == 1u64)
+    if !channel_vec || hw == 0u64 || channels == 0u64 { return false }
+    if a.data.len() != a.dims[0] * channels * hw || b.data.len() != channels { return false }
+    marrow_core.Backend.channel_f32(kind, a.data.view_of(), b.data.view_of(), mut out.view_of_mut(), a.dims[0], channels, hw)
+    true
 }
 
 fn onnx_simd_broadcast_f32(a: view OnnxTensor, b: view OnnxTensor, mut out: Vec<f32>, dims: [u64], op: str) -> bool {
@@ -1000,19 +1020,8 @@ fn onnx_eval_node_ext(
             }
         }
         let hw = if batch == 0u64 || chans == 0u64 { 0u64 } else { x.data.len() / (batch * chans) }
-        let out_d = Vec.with_capacity<f32>(x.data.len())
-        for bi in 0u64..batch {
-            for ci in 0u64..chans {
-                let inv = 1.0f32 / std.f32.sqrt(var_t.data[ci] + eps)
-                let g = scale.data[ci]
-                let b0 = bias.data[ci]
-                let mu = mean.data[ci]
-                let base = (bi * chans + ci) * hw
-                for p in 0u64..hw {
-                    out_d.push((x.data[base + p] - mu) * inv * g + b0)
-                }
-            }
-        }
+        let out_d = Vec.filled<f32>(x.data.len(), 0.0f32)
+        marrow_core.Backend.batchnorm_f32(x.data.view_of(), scale.data.view_of(), bias.data.view_of(), mean.data.view_of(), var_t.data.view_of(), eps, batch, chans, hw, mut out_d.view_of_mut())
         env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: onnx_shape_to_u64(x.dims.view_of()), data: move out_d })
         return true
     }
@@ -1697,23 +1706,15 @@ fn onnx_eval_node_cpu(
         let tanh_gelu = op == "Gelu" && onnx_gelu_tanh(node)?
         let alpha = if op == "HardSwish" { 1.0f32 / 6.0f32 } else { attr_f(node, "alpha", 0.2f32) }
         let beta = if op == "HardSwish" { 0.5f32 } else { attr_f(node, "beta", 0.5f32) }
-        let out_d = Vec.with_capacity<f32>(a.data.len())
-        for i in 0u64..a.data.len() {
-            let x = a.data[i]
-            if op == "Relu" { out_d.push(if x > 0.0f32 { x } else { 0.0f32 }) }
-            else if op == "HardSwish" || op == "HardSigmoid" {
-                let y = alpha * x + beta
-                let gate = if y < 0.0f32 { 0.0f32 } else if y > 1.0f32 { 1.0f32 } else { y }
-                out_d.push(if op == "HardSwish" { x * gate } else { gate })
-            }
-            else if op == "Sigmoid" { out_d.push(1.0f32 / (1.0f32 + std.f32.exp(-x))) }
-            else if op == "Silu" { out_d.push(x / (1.0f32 + std.f32.exp(-x))) }
-            else if !tanh_gelu { out_d.push(0.5f32 * x * (1.0f32 + std.f32.erf(x * 0.7071067811865475f32))) }
-            else {
-                let inner = 0.7978845608f32 * (x + 0.044715f32 * x * x * x)
-                out_d.push(0.5f32 * x * (1.0f32 + std.f32.tanh(inner)))
-            }
-        }
+        let out_d = Vec.filled<f32>(a.data.len(), 0.0f32)
+        let kind = if op == "Relu" { 0u8 }
+            else if op == "Sigmoid" { 1u8 }
+            else if op == "Silu" { 2u8 }
+            else if op == "HardSwish" { 3u8 }
+            else if op == "HardSigmoid" { 4u8 }
+            else if !tanh_gelu { 5u8 }
+            else { 6u8 }
+        marrow_core.Backend.unary_f32(kind, alpha, beta, a.data.view_of(), mut out_d.view_of_mut())
         let dims = Vec.new<u64>()
         for di in 0u64..a.dims.len() { dims.push(a.dims[di]) }
         env.insert(out_name.clone(), OnnxTensor { name: out_name.clone(), dims: move dims, data: move out_d })
@@ -1741,8 +1742,28 @@ fn onnx_eval_node_cpu(
     }
 }
 
+pub struct OnnxOpTime {
+    pub op: str
+    pub ms: f64
+    pub calls: u64
+}
+
+fn onnx_note_time(mut times: Map<str, OnnxOpTime>, op: str, ms: f64) {
+    if times.lookup(op.clone()) is .Some(prev) {
+        times.insert(op.clone(), OnnxOpTime { op: op.clone(), ms: prev.ms + ms, calls: prev.calls + 1u64 })
+    } else {
+        times.insert(op.clone(), OnnxOpTime { op: op.clone(), ms: ms, calls: 1u64 })
+    }
+}
+
 /// Execute an `OnnxProgram` over F32 inputs using `marrow_core.Backend`.
 pub fn run_onnx_f32(prog: view OnnxProgram, inputs: [OnnxTensor]) -> Vec<OnnxTensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let (outs, _times) = run_onnx_f32_profile(prog, inputs)?
+    outs
+}
+
+/// Same execution as `run_onnx_f32`, plus elapsed milliseconds and call counts by op type.
+pub fn run_onnx_f32_profile(prog: view OnnxProgram, inputs: [OnnxTensor]) -> (Vec<OnnxTensor>, Vec<OnnxOpTime>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let env = Map.new<str, OnnxTensor>()
     let ctx = marrow_core.Context.default(0u64)
     let ctx_env = Map.new<str, marrow_core.Tensor>()
@@ -1758,10 +1779,14 @@ pub fn run_onnx_f32(prog: view OnnxProgram, inputs: [OnnxTensor]) -> Vec<OnnxTen
             if !node.outputs[oi].is_empty() { last_use.insert(node.outputs[oi].clone(), ni) }
         }
     }
+    let times = Map.new<str, OnnxOpTime>()
     for ni in 0u64..prog.nodes.len() {
         let node = prog.nodes[ni]
         onnx_check_arity(node)?
+        let t0 = std.perf.now_ns()
         onnx_eval_node_cpu(prog, inputs, mut env, node, mut ctx, mut ctx_env, mut resident, false)?
+        let t1 = std.perf.now_ns()
+        onnx_note_time(mut times, node.op_type.clone(), (t1 - t0).to_f64() / 1000000.0f64)
         for ii in 0u64..node.inputs.len() {
             let name = node.inputs[ii].clone()
             if name.is_empty() { continue }
@@ -1790,7 +1815,14 @@ pub fn run_onnx_f32(prog: view OnnxProgram, inputs: [OnnxTensor]) -> Vec<OnnxTen
             outs.push(ot.to_owned())
         }
     }
-    outs
+    let rows = Vec.new<OnnxOpTime>()
+    let keys = times.keys()
+    for i in 0u64..keys.len() {
+        if times.lookup(keys[i].clone()) is .Some(row) {
+            rows.push(OnnxOpTime { op: row.op.clone(), ms: row.ms, calls: row.calls })
+        }
+    }
+    (move outs, move rows)
 }
 
 fn onnx_ensure_dev(

@@ -2118,6 +2118,27 @@ pub fn Context.adamw_update_f32(
     metas_mut[m_idx].version_snapshot = new_ver
 }
 
+/// Host readback that can use the active Backend copy kernel.
+pub fn Context.to_f32_vec_backend(ctx: Context, t: Tensor) -> Vec<f32> needs { Backend } fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let numel = compute_numel(meta.shape, meta.rank)
+    let s_idx = ctx.storage_index(meta.storage_key_raw)?
+    let storages_view = ctx.storages.values_view()
+    if meta.dtype == DType.F32 && is_contiguous(meta.shape, meta.strides, meta.rank) {
+        match storages_view[s_idx].buf {
+            StorageBuf.CpuF32 { data } => {
+                let off = meta.storage_offset.to_u64()
+                let out = Vec.with_capacity<f32>(numel)
+                for _i in 0u64..numel { out.push(0.0f32) }
+                Backend.copy_f32(data[off..(off + numel)], mut out.view_of_mut())
+                return out
+            }
+            _ => {}
+        }
+    }
+    ctx.to_f32_vec(t)?
+}
+
 pub fn Context.to_f32_vec(ctx: Context, t: Tensor) -> Vec<f32> fails { MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let numel = compute_numel(meta.shape, meta.rank)
