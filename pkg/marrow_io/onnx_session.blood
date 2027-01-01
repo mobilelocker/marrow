@@ -267,9 +267,24 @@ fn onnx_sess_run_graph(
             if allow_pin_const {
                 onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
                 if env.get_view_str(out_name.clone()) is .Some(ct) {
-                    sess.static_env.insert(out_name, clone_onnx_tensor(ct))
+                    sess.static_env.insert(out_name.clone(), clone_onnx_tensor(ct))
+                }
+            } else if env.get_view_str(out_name.clone()).is_none() {
+                if sess.static_env.get_view_str(out_name.clone()) is .Some(ct) {
+                    env.insert(out_name.clone(), clone_onnx_tensor(ct))
                 }
             }
+            on_dev.insert(out_name, false)
+        } else if op == "ConstantOfShape" || op == "Range" {
+            for ii in 0u64..node.inputs.len() {
+                let key = node.inputs[ii].clone()
+                if key.is_empty() { continue }
+                if onnx_sess_lookup_cpu(env, sess.static_env, prog, inputs, key.clone()).is_none() {
+                    onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, key)?
+                }
+            }
+            onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+            on_dev.insert(out_name, false)
         } else if op == "Shape" {
             let .Some(xd) = onnx_sess_dims_any(sess.ctx, prog, inputs, env, sess.static_env, dev_env, on_dev, sess.dev_inits, node.inputs[0u64].clone())? else {
                 fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Shape input" }
@@ -848,7 +863,11 @@ fn onnx_sess_run_graph(
         } else {
             used_cpu = true
             for ii in 0u64..node.inputs.len() {
-                onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[ii].clone())?
+                let key = node.inputs[ii].clone()
+                if key.is_empty() { continue }
+                if onnx_sess_lookup_cpu(env, sess.static_env, prog, inputs, key.clone()).is_none() {
+                    onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, key)?
+                }
             }
             onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
             for oi in 0u64..node.outputs.len() {

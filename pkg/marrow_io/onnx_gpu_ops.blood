@@ -1,6 +1,11 @@
 /// GPU routing helpers for ONNX ops that already have Context device kernels.
 namespace marrow_io
 
+/// Shape math stays on the host. These ops must not download activation tensors.
+pub fn onnx_shape_only_op(op: str) -> bool {
+    op == "Constant" || op == "Shape" || op == "ConstantOfShape" || op == "Range"
+}
+
 /// True when the CUDA HardSigmoid kernel matches the ONNX attributes.
 /// The kernel is fixed at alpha 1/6 and beta 1/2. Other slopes stay eligible
 /// because the router builds them from scale, bias and clamp.
