@@ -247,6 +247,8 @@ def check_ci_workflows() -> list[str]:
         errs.append(".github/workflows/ci.yml missing valid blood-<ver>- release asset prefix")
     if not re.search(r"\bubuntu-24\.04\b", ci_txt):
         errs.append(".github/workflows/ci.yml must run on Ubuntu 24.04")
+    if not re.search(r"(?m)^    name:\s*test\s*$", ci_txt):
+        errs.append(".github/workflows/ci.yml must name the job exactly test")
     if "regression_guard.py" not in ci_txt:
         errs.append(".github/workflows/ci.yml must run tests/regression_guard.py")
     if "blood pkg fetch" not in ci_txt:
