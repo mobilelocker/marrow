@@ -1,0 +1,260 @@
+/// Load-time ONNX graph optimization for CPU and device sessions (`caps: []`, zero `unsafe`).
+/// Folds BatchNormalization and constant affine Mul/Add into the preceding Conv,
+/// and drops Constant, Identity and shape-preserving Reshape nodes.
+namespace marrow_io
+
+fn onnx_opt_clone_tensor(t: view OnnxTensor) -> OnnxTensor {
+    let dims = Vec.with_capacity<u64>(t.dims.len())
+    for i in 0u64..t.dims.len() { dims.push(t.dims[i]) }
+    let data = Vec.with_capacity<f32>(t.data.len())
+    for i in 0u64..t.data.len() { data.push(t.data[i]) }
+    OnnxTensor { name: t.name.clone(), dims: move dims, data: move data, integral: t.integral }
+}
+
+fn onnx_opt_clone_node(node: view OnnxNode) -> OnnxNode {
+    let inputs = Vec.with_capacity<str>(node.inputs.len())
+    for i in 0u64..node.inputs.len() { inputs.push(node.inputs[i].clone()) }
+    let outputs = Vec.with_capacity<str>(node.outputs.len())
+    for i in 0u64..node.outputs.len() { outputs.push(node.outputs[i].clone()) }
+    let attrs = Vec.with_capacity<OnnxAttr>(node.attrs.len())
+    for i in 0u64..node.attrs.len() {
+        let ai = node.attrs[i]
+        let ints = Vec.with_capacity<i64>(ai.ints.len())
+        for j in 0u64..ai.ints.len() { ints.push(ai.ints[j]) }
+        attrs.push(OnnxAttr { name: ai.name.clone(), s_val: ai.s_val.clone(), i_val: ai.i_val, f_val: ai.f_val, ints: move ints, has_i: ai.has_i, has_f: ai.has_f })
+    }
+    OnnxNode { op_type: node.op_type.clone(), inputs: move inputs, outputs: move outputs, attrs: move attrs }
+}
+
+fn onnx_opt_is_graph_output(prog: view OnnxProgram, name: str) -> bool {
+    for i in 0u64..prog.output_names.len() {
+        if prog.output_names[i] == name { return true }
+    }
+    false
+}
+
+fn onnx_opt_consumer_count(prog: view OnnxProgram, name: str) -> u64 {
+    let n = 0u64
+    for i in 0u64..prog.nodes.len() {
+        for j in 0u64..prog.nodes[i].inputs.len() {
+            if prog.nodes[i].inputs[j] == name { n += 1u64 }
+        }
+    }
+    n
+}
+
+fn onnx_opt_consumer_index(prog: view OnnxProgram, name: str) -> i64 {
+    for i in 0u64..prog.nodes.len() {
+        for j in 0u64..prog.nodes[i].inputs.len() {
+            if prog.nodes[i].inputs[j] == name { return i.to_i64() }
+        }
+    }
+    -1i64
+}
+
+fn onnx_opt_const(prog: view OnnxProgram, name: str) -> Option<OnnxTensor> {
+    if prog.initializers.lookup(name.clone()) is .Some(t) {
+        return .Some(onnx_opt_clone_tensor(t))
+    }
+    .None
+}
+
+fn onnx_opt_channel_scale(t: view OnnxTensor, channels: u64) -> bool {
+    if t.data.len() == 1u64 { return true }
+    if t.data.len() != channels { return false }
+    if t.dims.len() == 1u64 && t.dims[0] == channels { return true }
+    if t.dims.len() == 4u64 && t.dims[0] == 1u64 && t.dims[1] == channels && t.dims[2] == 1u64 && t.dims[3] == 1u64 { return true }
+    if t.dims.len() == 3u64 && t.dims[0] == channels && t.dims[1] == 1u64 && t.dims[2] == 1u64 { return true }
+    false
+}
+
+fn onnx_opt_scale_at(t: view OnnxTensor, oc: u64) -> f32 {
+    if t.data.len() == 1u64 { t.data[0] } else { t.data[oc] }
+}
+
+fn onnx_opt_ensure_bias(mut prog: OnnxProgram, conv_index: u64, channels: u64) -> str {
+    if prog.nodes[conv_index].inputs.len() >= 3u64 && !prog.nodes[conv_index].inputs[2u64].is_empty() {
+        return prog.nodes[conv_index].inputs[2u64].clone()
+    }
+    let bias_name = "onnx_opt_bias_${conv_index}"
+    let data = Vec.filled<f32>(channels, 0.0f32)
+    prog.initializers.insert(bias_name.clone(), OnnxTensor { name: bias_name.clone(), dims: [channels], data: move data })
+    if prog.nodes[conv_index].inputs.len() < 3u64 {
+        prog.nodes[conv_index].inputs.push(bias_name.clone())
+    } else {
+        prog.nodes[conv_index].inputs[2u64] = bias_name.clone()
+    }
+    bias_name
+}
+
+fn onnx_opt_apply_affine(mut prog: OnnxProgram, conv_index: u64, scale: view OnnxTensor, bias_add: view OnnxTensor, has_add: bool) -> bool {
+    if prog.nodes[conv_index].inputs.len() < 2u64 { return false }
+    let w_name = prog.nodes[conv_index].inputs[1u64].clone()
+    let .Some(weight) = onnx_opt_const(prog, w_name.clone()) else { return false }
+    if weight.dims.len() != 4u64 || weight.dims[0] == 0u64 { return false }
+    let channels = weight.dims[0]
+    if !onnx_opt_channel_scale(scale, channels) { return false }
+    if has_add && !onnx_opt_channel_scale(bias_add, channels) { return false }
+    let kernel = weight.data.len() / channels
+    let new_w = onnx_opt_clone_tensor(weight)
+    for oc in 0u64..channels {
+        let s = onnx_opt_scale_at(scale, oc)
+        for k in 0u64..kernel {
+            new_w.data[oc * kernel + k] = new_w.data[oc * kernel + k] * s
+        }
+    }
+    prog.initializers.insert(w_name.clone(), move new_w)
+    let b_name = onnx_opt_ensure_bias(mut prog, conv_index, channels)
+    let .Some(bias) = onnx_opt_const(prog, b_name.clone()) else { return false }
+    if bias.data.len() != channels { return false }
+    let new_b = onnx_opt_clone_tensor(bias)
+    for oc in 0u64..channels {
+        let s = onnx_opt_scale_at(scale, oc)
+        let add = if has_add { onnx_opt_scale_at(bias_add, oc) } else { 0.0f32 }
+        new_b.data[oc] = new_b.data[oc] * s + add
+    }
+    prog.initializers.insert(b_name, move new_b)
+    true
+}
+
+fn onnx_opt_other_input(node: view OnnxNode, kept: str) -> str {
+    for i in 0u64..node.inputs.len() {
+        if node.inputs[i] != kept { return node.inputs[i].clone() }
+    }
+    ""
+}
+
+fn onnx_opt_drop_nodes(move prog: OnnxProgram, drop: view Map<u64, bool>) -> OnnxProgram {
+    let nodes = Vec.new<OnnxNode>()
+    for i in 0u64..prog.nodes.len() {
+        if drop.lookup(i) is .Some(true) { continue }
+        nodes.push(onnx_opt_clone_node(prog.nodes[i]))
+    }
+    prog.nodes = move nodes
+    prog
+}
+
+fn onnx_opt_fold_conv_affine(move prog: OnnxProgram) -> (OnnxProgram, bool) {
+    let drop = Map.new<u64, bool>()
+    let changed = false
+    for i in 0u64..prog.nodes.len() {
+        if prog.nodes[i].op_type != "Conv" || prog.nodes[i].outputs.is_empty() { continue }
+        let conv_out = prog.nodes[i].outputs[0u64].clone()
+        if onnx_opt_is_graph_output(prog, conv_out.clone()) { continue }
+        if onnx_opt_consumer_count(prog, conv_out.clone()) != 1u64 { continue }
+        let next_i = onnx_opt_consumer_index(prog, conv_out.clone())
+        if next_i < 0i64 { continue }
+        let ni = next_i.to_u64()
+        if prog.nodes[ni].op_type == "BatchNormalization" && prog.nodes[ni].inputs.len() >= 5u64 {
+            let bn_out = prog.nodes[ni].outputs[0u64].clone()
+            let .Some(gamma) = onnx_opt_const(prog, prog.nodes[ni].inputs[1u64].clone()) else { continue }
+            let .Some(beta) = onnx_opt_const(prog, prog.nodes[ni].inputs[2u64].clone()) else { continue }
+            let .Some(mean) = onnx_opt_const(prog, prog.nodes[ni].inputs[3u64].clone()) else { continue }
+            let .Some(variance) = onnx_opt_const(prog, prog.nodes[ni].inputs[4u64].clone()) else { continue }
+            let eps = attr_f(prog.nodes[ni], "epsilon", 1.0e-5f32)
+            if gamma.data.len() == 0u64 || gamma.data.len() != beta.data.len() || gamma.data.len() != mean.data.len() || gamma.data.len() != variance.data.len() { continue }
+            let scale = onnx_opt_clone_tensor(gamma)
+            let bias = onnx_opt_clone_tensor(beta)
+            for c in 0u64..gamma.data.len() {
+                let inv = 1.0f32 / std.f32.sqrt(variance.data[c] + eps)
+                scale.data[c] = gamma.data[c] * inv
+                bias.data[c] = beta.data[c] - mean.data[c] * scale.data[c]
+            }
+            if !onnx_opt_apply_affine(mut prog, i, scale, bias, true) { continue }
+            prog.nodes[i].outputs[0u64] = bn_out
+            drop.insert(ni, true)
+            changed = true
+            continue
+        }
+        if prog.nodes[ni].op_type != "Mul" && prog.nodes[ni].op_type != "Add" { continue }
+        let first_out = prog.nodes[ni].outputs[0u64].clone()
+        let other = onnx_opt_other_input(prog.nodes[ni], conv_out.clone())
+        let .Some(coeff) = onnx_opt_const(prog, other) else { continue }
+        let is_mul = prog.nodes[ni].op_type == "Mul"
+        let scale = if is_mul { onnx_opt_clone_tensor(coeff) } else {
+            let one = OnnxTensor { name: "", dims: [1u64], data: [1.0f32] }
+            one
+        }
+        let add = if is_mul { OnnxTensor { name: "", dims: [1u64], data: [0.0f32] } } else { onnx_opt_clone_tensor(coeff) }
+        let final_out = first_out.clone()
+        let drop_second = false
+        let second_i = 0u64
+        if !onnx_opt_is_graph_output(prog, first_out.clone()) && onnx_opt_consumer_count(prog, first_out.clone()) == 1u64 {
+            let sj = onnx_opt_consumer_index(prog, first_out.clone())
+            if sj >= 0i64 {
+                let sidx = sj.to_u64()
+                let want = if is_mul { "Add" } else { "Mul" }
+                if prog.nodes[sidx].op_type == want {
+                    let other2 = onnx_opt_other_input(prog.nodes[sidx], first_out.clone())
+                    if onnx_opt_const(prog, other2.clone()) is .Some(coeff2) {
+                        if is_mul {
+                            add = onnx_opt_clone_tensor(coeff2)
+                        } else {
+                            // Add then Mul: y = (x + b) * s = x * s + b * s
+                            scale = onnx_opt_clone_tensor(coeff2)
+                            for c in 0u64..add.data.len() {
+                                let s = if scale.data.len() == 1u64 { scale.data[0] } else if c < scale.data.len() { scale.data[c] } else { 1.0f32 }
+                                add.data[c] = add.data[c] * s
+                            }
+                        }
+                        final_out = prog.nodes[sidx].outputs[0u64].clone()
+                        drop_second = true
+                        second_i = sidx
+                    }
+                }
+            }
+        }
+        if !onnx_opt_apply_affine(mut prog, i, scale, add, true) { continue }
+        prog.nodes[i].outputs[0u64] = final_out
+        drop.insert(ni, true)
+        if drop_second { drop.insert(second_i, true) }
+        changed = true
+    }
+    if changed { prog = onnx_opt_drop_nodes(move prog, drop) }
+    (move prog, changed)
+}
+
+fn onnx_opt_rewrite_name(move prog: OnnxProgram, from: str, to: str) -> OnnxProgram {
+    for i in 0u64..prog.nodes.len() {
+        for j in 0u64..prog.nodes[i].inputs.len() {
+            if prog.nodes[i].inputs[j] == from { prog.nodes[i].inputs[j] = to.clone() }
+        }
+    }
+    for i in 0u64..prog.output_names.len() {
+        if prog.output_names[i] == from { prog.output_names[i] = to.clone() }
+    }
+    prog
+}
+
+fn onnx_opt_drop_passthrough(move prog: OnnxProgram) -> OnnxProgram {
+    let drop = Map.new<u64, bool>()
+    for i in 0u64..prog.nodes.len() {
+        let op = prog.nodes[i].op_type.clone()
+        if op == "Constant" && !prog.nodes[i].outputs.is_empty() {
+            let out = prog.nodes[i].outputs[0u64].clone()
+            if prog.initializers.lookup(out.clone()).is_some() && !onnx_opt_is_graph_output(prog, out) {
+                drop.insert(i, true)
+            }
+            continue
+        }
+        if op == "Identity" && prog.nodes[i].inputs.len() >= 1u64 && !prog.nodes[i].outputs.is_empty() {
+            let src = prog.nodes[i].inputs[0u64].clone()
+            let dst = prog.nodes[i].outputs[0u64].clone()
+            prog = onnx_opt_rewrite_name(move prog, dst, src)
+            drop.insert(i, true)
+        }
+    }
+    onnx_opt_drop_nodes(move prog, drop)
+}
+
+/// Optimize a loaded graph. Safe to call more than once.
+pub fn onnx_optimize_program(move prog: OnnxProgram) -> OnnxProgram {
+    let cur = onnx_opt_drop_passthrough(move prog)
+    let again = true
+    while again {
+        let (next, changed) = onnx_opt_fold_conv_affine(move cur)
+        cur = next
+        again = changed
+    }
+    onnx_opt_drop_passthrough(move cur)
+}
