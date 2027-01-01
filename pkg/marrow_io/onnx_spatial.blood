@@ -115,3 +115,21 @@ fn onnx_conv_input(
     width.before = 0i64
     (padded, h, width)
 }
+
+/// Same padding rule as `onnx_conv_input`, starting from a tensor already in `ctx`.
+fn onnx_conv_cached(
+    mut ctx: marrow_core.Context, node: view OnnxNode, input: marrow_core.Tensor, in_dims: [u64], w_dims: [u64],
+) -> (marrow_core.Tensor, OnnxWindow, OnnxWindow) fails { marrow_core.MarrowError } {
+    let (h, width) = onnx_spatial_dims(node, in_dims, .Some(w_dims))?
+    if h.before == h.after && width.before == width.after { return (input, h, width) }
+    let pad = [width.before, width.after, h.before, h.after]
+    let bytes = std.i64.MAX.to_u64() / 4u64
+    for d in [in_dims[0], in_dims[1], in_dims[2] + h.before.to_u64() + h.after.to_u64(), in_dims[3] + width.before.to_u64() + width.after.to_u64()] {
+        if d == 0u64 || d > bytes { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX padded input overflow" } }
+        bytes /= d
+    }
+    let padded = ctx.constant_pad_nd(input, pad, 0.0f32)?
+    h.before = 0i64
+    width.before = 0i64
+    (padded, h, width)
+}
