@@ -4,6 +4,7 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+- Time the real PP-OCRv4 detection, classification and recognition graphs on synthetic pages and crop batches, with ONNX Runtime CPU as the test-only reference.
 - Parallelize large CPU `Add`, `Mul`, `Div`, activations, BatchNorm, Resize, im2col and host copies across `marrow_cpu_mt` threads when the tensor has at least 65536 elements. Wide NN GEMM uses one `f32x8` column slice per thread.
 - Make `marrow_run --threads N` set `BLOOD_THREADS` before the CPU pool starts. `marrow_cpu_mt` splits depthwise planes across threads, and small-M GEMM now runs the `f32x8` kernel on one column slice per thread.
 - Run `run_onnx_f32` with one CPU `Context`. Upload each initializer once, keep context op results in that context, release activations after their last use, and copy back to `OnnxTensor` only when a host op or a graph output needs the values.
