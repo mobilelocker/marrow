@@ -621,12 +621,24 @@ fn onnx_compute_broadcast_f32(a: view OnnxTensor, b: view OnnxTensor, op: str) -
         fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX ${op} data length mismatch" }
     }
     let out_d = Vec.with_capacity<f32>(total)
+    for _i in 0u64..total { out_d.push(0.0f32) }
+    // Equal shapes use one contiguous SIMD pass. Add, Mul and Div stay exact for finite values.
+    if sa == total && sb == total && (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
+        onnx_simd_equal_f32(a.data.view_of(), b.data.view_of(), mut out_d.view_of_mut(), op)
+        return OnnxTensor { name: "", dims: move dims, data: move out_d }
+    }
+    // A scalar or NCHW channel vector keeps the broadcast and vectorizes the inner span.
+    if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") && onnx_simd_broadcast_f32(a, b, mut out_d, dims.view_of(), op) {
+        return OnnxTensor { name: "", dims: move dims, data: move out_d }
+    }
     // Equal shapes, scalars and trailing bias vectors need no coordinate decomposition.
     if sa == total && (sb == total || br <= 1u64) {
         let offset = 0u64
+        let oi = 0u64
         while offset < total {
             for j in 0u64..sb {
-                out_d.push(onnx_binary_f32(op, a.data[offset + j], b.data[j]))
+                out_d[oi] = onnx_binary_f32(op, a.data[offset + j], b.data[j])
+                oi += 1u64
             }
             offset += sb
         }
@@ -645,9 +657,68 @@ fn onnx_compute_broadcast_f32(a: view OnnxTensor, b: view OnnxTensor, op: str) -
             ai += coord * a_st[ox_rev]
             bi += coord * b_st[ox_rev]
         }
-        out_d.push(onnx_binary_f32(op, a.data[ai], b.data[bi]))
+        out_d[idx] = onnx_binary_f32(op, a.data[ai], b.data[bi])
     }
     OnnxTensor { name: "", dims: move dims, data: move out_d }
+}
+
+fn onnx_simd_equal_f32(a: [f32], b: [f32], mut out: [f32], op: str) {
+    let n = out.len()
+    let i = 0u64
+    while i + 8u64 <= n {
+        let av = std.simd.f32x8.load_slice(a, i)
+        let bv = std.simd.f32x8.load_slice(b, i)
+        let rv = if op == "Add" { std.simd.f32x8.add(av, bv) }
+            else if op == "Sub" { std.simd.f32x8.sub(av, bv) }
+            else if op == "Div" { std.simd.f32x8.div(av, bv) }
+            else { std.simd.f32x8.mul(av, bv) }
+        std.simd.f32x8.store_slice(rv, mut out, i)
+        i += 8u64
+    }
+    while i < n {
+        out[i] = onnx_binary_f32(op, a[i], b[i])
+        i += 1u64
+    }
+}
+
+fn onnx_simd_span_f32(src: [f32], src_off: u64, scale: f32, mut out: [f32], out_off: u64, span: u64, op: str) {
+    let bv = std.simd.f32x8.splat(scale)
+    let i = 0u64
+    while i + 8u64 <= span {
+        let av = std.simd.f32x8.load_slice(src, src_off + i)
+        let rv = if op == "Add" { std.simd.f32x8.add(av, bv) }
+            else if op == "Sub" { std.simd.f32x8.sub(av, bv) }
+            else if op == "Div" { std.simd.f32x8.div(av, bv) }
+            else { std.simd.f32x8.mul(av, bv) }
+        std.simd.f32x8.store_slice(rv, mut out, out_off + i)
+        i += 8u64
+    }
+    while i < span {
+        out[out_off + i] = onnx_binary_f32(op, src[src_off + i], scale)
+        i += 1u64
+    }
+}
+
+fn onnx_simd_broadcast_f32(a: view OnnxTensor, b: view OnnxTensor, mut out: Vec<f32>, dims: [u64], op: str) -> bool {
+    let out_len = out.len()
+    if b.data.len() == 1u64 && a.data.len() == out_len {
+        onnx_simd_span_f32(a.data.view_of(), 0u64, b.data[0], mut out, 0u64, out_len, op)
+        return true
+    }
+    if a.dims.len() != 4u64 || dims.len() != 4u64 { return false }
+    let channels = a.dims[1]
+    let hw = a.dims[2] * a.dims[3]
+    let channel_vec = (b.dims.len() == 1u64 && b.dims[0] == channels) ||
+        (b.dims.len() == 4u64 && b.dims[0] == 1u64 && b.dims[1] == channels && b.dims[2] == 1u64 && b.dims[3] == 1u64)
+    if !channel_vec || hw == 0u64 || channels == 0u64 { return false }
+    if a.data.len() != a.dims[0] * channels * hw || b.data.len() != channels { return false }
+    for n in 0u64..a.dims[0] {
+        for c in 0u64..channels {
+            let off = (n * channels + c) * hw
+            onnx_simd_span_f32(a.data.view_of(), off, b.data[c], mut out, off, hw, op)
+        }
+    }
+    true
 }
 
 // Keep constants and caller-owned feeds borrowed. Only intermediate values belong in env.

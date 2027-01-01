@@ -1,0 +1,54 @@
+/// Elementwise SIMD coverage for equal NCHW tensors and channel broadcasts.
+namespace marrow_io
+
+fn simd_close_exact(actual: [f32], expected: [f32]) -> bool {
+    if actual.len() != expected.len() { return false }
+    for i in 0u64..actual.len() {
+        if actual[i] != expected[i] { return false }
+    }
+    true
+}
+
+test "onnx SIMD Add Mul Div match scalar results on equal NCHW tensors" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let a_data = Vec.new<f32>()
+            let b_data = Vec.new<f32>()
+            for i in 0u64..24u64 {
+                a_data.push((i.to_f32() - 7.0f32) * 0.25f32)
+                b_data.push((i.to_f32() + 1.0f32) * 0.5f32)
+            }
+            let a = OnnxTensor { name: "A", dims: [1u64, 2u64, 3u64, 4u64], data: a_data }
+            let b = OnnxTensor { name: "B", dims: [1u64, 2u64, 3u64, 4u64], data: b_data }
+            let add = onnx_compute_broadcast_f32(a, b, "Add")?
+            let mul = onnx_compute_broadcast_f32(a, b, "Mul")?
+            let div = onnx_compute_broadcast_f32(a, b, "Div")?
+            let add_exp = Vec.new<f32>()
+            let mul_exp = Vec.new<f32>()
+            let div_exp = Vec.new<f32>()
+            for i in 0u64..24u64 {
+                add_exp.push(a.data[i] + b.data[i])
+                mul_exp.push(a.data[i] * b.data[i])
+                div_exp.push(a.data[i] / b.data[i])
+            }
+            assert(simd_close_exact(add.data.view_of(), add_exp.view_of()))
+            assert(simd_close_exact(mul.data.view_of(), mul_exp.view_of()))
+            assert(simd_close_exact(div.data.view_of(), div_exp.view_of()))
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx SIMD channel broadcast multiplies each NCHW plane" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let x = onnx_test_operand("X", [1u64, 2u64, 1u64, 5u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32])
+            let scale = onnx_test_operand("S", [1u64, 2u64, 1u64, 1u64], [2.0f32, 0.5f32])
+            let y = onnx_compute_broadcast_f32(x, scale, "Mul")?
+            let expected = [2.0f32, 4.0f32, 6.0f32, 8.0f32, 10.0f32, 3.0f32, 3.5f32, 4.0f32, 4.5f32, 5.0f32]
+            assert(simd_close_exact(y.data.view_of(), expected))
+            let bias = onnx_test_operand("B", [1u64], [1.5f32])
+            let z = onnx_compute_broadcast_f32(x, bias, "Add")?
+            assert(z.data[0] == 2.5f32 && z.data[9] == 11.5f32)
+        } catch { _ => assert(false) }
+    }
+}
