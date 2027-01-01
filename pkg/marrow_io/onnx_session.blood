@@ -700,6 +700,151 @@ fn onnx_sess_run_graph(
             let ty = if numel == 0u64 { ta } else { sess.ctx.softmax(ta, axis.to_i64())? }
             dev_env.insert(out_name.clone(), ty)
             on_dev.insert(out_name, true)
+        } else if op == "HardSwish" || op == "HardSigmoid" {
+            let tx = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), allow_pin_const)?
+            let ty = if op == "HardSwish" {
+                onnx_gpu_hardswish(mut sess.ctx, tx)?
+            } else {
+                onnx_gpu_hardsigmoid(mut sess.ctx, tx, attr_f(node, "alpha", 0.2f32), attr_f(node, "beta", 0.5f32))?
+            }
+            dev_env.insert(out_name.clone(), ty)
+            on_dev.insert(out_name, true)
+        } else if op == "Clip" {
+            let min_len = 0u64
+            let max_len = 0u64
+            let lo = -3.4028235e38f32
+            let hi = 3.4028235e38f32
+            if node.inputs.len() >= 2u64 && !node.inputs[1u64].is_empty() {
+                if onnx_sess_lookup_cpu(env, sess.static_env, prog, inputs, node.inputs[1u64].clone()) is .Some(mt) {
+                    min_len = mt.data.len()
+                    if mt.data.len() == 1u64 { lo = mt.data[0] }
+                } else { min_len = 2u64 }
+            }
+            if node.inputs.len() >= 3u64 && !node.inputs[2u64].is_empty() {
+                if onnx_sess_lookup_cpu(env, sess.static_env, prog, inputs, node.inputs[2u64].clone()) is .Some(xt) {
+                    max_len = xt.data.len()
+                    if xt.data.len() == 1u64 { hi = xt.data[0] }
+                } else { max_len = 2u64 }
+            }
+            if onnx_gpu_clip_ok(min_len, max_len) {
+                let tx = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), allow_pin_const)?
+                let ty = onnx_gpu_clip(mut sess.ctx, tx, lo, hi)?
+                dev_env.insert(out_name.clone(), ty)
+                on_dev.insert(out_name, true)
+            } else {
+                used_cpu = true
+                for ii in 0u64..node.inputs.len() {
+                    onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[ii].clone())?
+                }
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                on_dev.insert(out_name, false)
+            }
+        } else if op == "Pow" {
+            let d0 = onnx_sess_dims_any(sess.ctx, prog, inputs, env, sess.static_env, dev_env, on_dev, sess.dev_inits, node.inputs[0u64].clone())?
+            let d1 = onnx_sess_dims_any(sess.ctx, prog, inputs, env, sess.static_env, dev_env, on_dev, sess.dev_inits, node.inputs[1u64].clone())?
+            let gpu_ok = false
+            if d0 is .Some(a_dims) && d1 is .Some(b_dims) { gpu_ok = onnx_gpu_pow_ok(a_dims.len(), b_dims.len()) }
+            if gpu_ok {
+                let ta = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), allow_pin_const)?
+                let tb = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[1u64].clone(), allow_pin_const)?
+                let ty = onnx_gpu_pow(mut sess.ctx, ta, tb)?
+                dev_env.insert(out_name.clone(), ty)
+                on_dev.insert(out_name, true)
+            } else {
+                used_cpu = true
+                onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[0u64].clone())?
+                onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[1u64].clone())?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                on_dev.insert(out_name, false)
+            }
+        } else if op == "BatchNormalization" {
+            if attr_i(node, "training_mode", 0i64) != 0i64 {
+                fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX BatchNormalization expects inference with a channel axis" }
+            }
+            let tx = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), allow_pin_const)?
+            let ts = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[1u64].clone(), allow_pin_const)?
+            let tb = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[2u64].clone(), allow_pin_const)?
+            let tm = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[3u64].clone(), allow_pin_const)?
+            let tv = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[4u64].clone(), allow_pin_const)?
+            let ty = onnx_gpu_batch_norm(mut sess.ctx, tx, ts, tb, tm, tv, attr_f(node, "epsilon", 1.0e-5f32))?
+            dev_env.insert(out_name.clone(), ty)
+            on_dev.insert(out_name, true)
+        } else if op == "AveragePool" {
+            let .Some(x_dims) = onnx_sess_dims_any(sess.ctx, prog, inputs, env, sess.static_env, dev_env, on_dev, sess.dev_inits, node.inputs[0u64].clone())? else {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing AveragePool X" }
+            }
+            let handled = false
+            if x_dims.len() == 4u64 {
+                let (h, w) = onnx_spatial_dims(node, x_dims.view_of(), .None)?
+                if onnx_gpu_avgpool_ok(h, w, attr_i(node, "ceil_mode", 0i64) == 1i64, attr_i(node, "count_include_pad", 0i64) == 1i64) {
+                    let tx = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), allow_pin_const)?
+                    let ty = onnx_gpu_avg_pool(mut sess.ctx, tx, h, w)?
+                    dev_env.insert(out_name.clone(), ty)
+                    on_dev.insert(out_name.clone(), true)
+                    handled = true
+                }
+            }
+            if !handled {
+                used_cpu = true
+                onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[0u64].clone())?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                on_dev.insert(out_name, false)
+            }
+        } else if op == "ConvTranspose" {
+            let pads = attr_ints(node, "pads")
+            if pads.is_empty() { for _i in 0u64..4u64 { pads.push(0i64) } }
+            if !onnx_gpu_conv_transpose_ok(pads.view_of()) {
+                fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX ConvTranspose asymmetric pads" }
+            }
+            let strides = attr_ints(node, "strides")
+            let dilations = attr_ints(node, "dilations")
+            let output_padding = attr_ints(node, "output_padding")
+            if strides.is_empty() { strides.push(1i64); strides.push(1i64) }
+            if dilations.is_empty() { dilations.push(1i64); dilations.push(1i64) }
+            if output_padding.is_empty() { output_padding.push(0i64); output_padding.push(0i64) }
+            let tx = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), allow_pin_const)?
+            let tw = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[1u64].clone(), allow_pin_const)?
+            let b_opt: Option<marrow_core.Tensor> = if node.inputs.len() >= 3u64 && !node.inputs[2u64].is_empty() {
+                .Some(onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[2u64].clone(), allow_pin_const)?)
+            } else { .None }
+            let ty = onnx_gpu_conv_transpose(mut sess.ctx, tx, tw, b_opt, strides.view_of(), pads.view_of(), dilations.view_of(), output_padding.view_of(), attr_i(node, "group", 1i64))?
+            dev_env.insert(out_name.clone(), ty)
+            on_dev.insert(out_name, true)
+        } else if op == "Resize" {
+            let .Some(x_dims) = onnx_sess_dims_any(sess.ctx, prog, inputs, env, sess.static_env, dev_env, on_dev, sess.dev_inits, node.inputs[0u64].clone())? else {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Resize X" }
+            }
+            let mode = onnx_text_attr(node, "mode", "nearest")
+            let transform = onnx_text_attr(node, "coordinate_transformation_mode", if prog.opset < 11i64 { "asymmetric" } else { "half_pixel" })
+            let nearest = onnx_text_attr(node, "nearest_mode", if prog.opset < 11i64 { "floor" } else { "round_prefer_floor" })
+            let kind = onnx_gpu_resize_kind(mode, transform, nearest)
+            let scales = Vec.new<f32>()
+            let sizes = Vec.new<i64>()
+            let si = if prog.opset < 11i64 { 1u64 } else { 2u64 }
+            if si < node.inputs.len() && !node.inputs[si].is_empty() {
+                if onnx_sess_lookup_cpu(env, sess.static_env, prog, inputs, node.inputs[si].clone()) is .Some(sv) {
+                    for i in 0u64..sv.data.len() { scales.push(sv.data[i]) }
+                }
+            }
+            let size_i = 3u64
+            if size_i < node.inputs.len() && !node.inputs[size_i].is_empty() {
+                if onnx_sess_lookup_i64(env, sess.static_env, prog, inputs, node.inputs[size_i].clone())? is .Some(zv) {
+                    for i in 0u64..zv.len() { sizes.push(zv[i]) }
+                }
+            }
+            let axes = attr_ints(node, "axes")
+            let (out_h, out_w, hw_ok) = onnx_gpu_resize_hw(x_dims.view_of(), scales.view_of(), sizes.view_of(), axes.view_of())?
+            if kind >= 0i64 && hw_ok && x_dims.len() == 4u64 {
+                let tx = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), allow_pin_const)?
+                let ty = onnx_gpu_resize(mut sess.ctx, tx, out_h, out_w, kind)?
+                dev_env.insert(out_name.clone(), ty)
+                on_dev.insert(out_name.clone(), true)
+            } else {
+                used_cpu = true
+                onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, node.inputs[0u64].clone())?
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node)?
+                on_dev.insert(out_name, false)
+            }
         } else {
             used_cpu = true
             for ii in 0u64..node.inputs.len() {
