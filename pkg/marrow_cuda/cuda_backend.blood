@@ -4,6 +4,8 @@ namespace marrow_cuda
 pub extern service CudaSys {
     fn init() -> i32 = "marrow_cuda_init"
     fn device_info(mut out_major: i32, mut out_minor: i32, mut out_vram_mb: u64) -> i32 = "marrow_cuda_device_info"
+    fn mem_info(mut out_free_bytes: u64, mut out_total_bytes: u64) -> i32 = "marrow_cuda_mem_info"
+    fn driver_version(mut out_version: i32) -> i32 = "marrow_cuda_driver_version"
     fn malloc(bytes: u64, mut out_ptr: u64) -> i32 = "marrow_cuda_malloc"
     fn free(dptr: u64) -> i32 = "marrow_cuda_free"
     fn malloc_host(bytes: u64, mut out_ptr: u64) -> i32 = "marrow_cuda_malloc_host"

@@ -1,0 +1,20 @@
+/// CUDA memory and driver queries. Skip cleanly when no GPU driver is present.
+namespace marrow_cuda
+
+test "CUDA memory info and driver version skip without a GPU" {
+    provide { CudaSys, CudaTrainSys } {
+        let free_b: u64 = 0u64
+        let total_b: u64 = 0u64
+        let version: i32 = 0i32
+        let mem_rc = CudaSys.mem_info(mut free_b, mut total_b)
+        let ver_rc = CudaSys.driver_version(mut version)
+        if mem_rc != 0i32 || ver_rc != 0i32 {
+            assert(mem_rc != 0i32 && ver_rc != 0i32)
+            return
+        }
+        assert(total_b > 0u64 && free_b <= total_b)
+        assert(version >= 12000i32)
+        let peak = CudaTrainSys.peak_bytes()
+        assert(peak >= 0u64)
+    }
+}
