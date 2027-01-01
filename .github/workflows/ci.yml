@@ -34,12 +34,12 @@ jobs:
           BLOOD_BIN="$(find "$DEST" -type f -name blood | head -n 1)"
           chmod +x "$BLOOD_BIN"
           echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
-          blood --version
 
       - name: Fetch packages
         shell: bash
         run: |
           set -euo pipefail
+          blood --version
           blood pkg fetch
 
       - name: Check
