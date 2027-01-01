@@ -1,0 +1,51 @@
+/// ONNX GridSample, GatherElements, Tile, Log, Sign, And, and Not coverage.
+namespace marrow_io
+
+fn heron_close(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= 1.0e-4f32
+}
+
+test "onnx GridSample bilinear zeros matches the core sampler" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let x = onnx_test_operand("X", [1u64, 1u64, 3u64, 4u64], [0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32])
+            let g = onnx_test_operand("G", [1u64, 1u64, 4u64, 2u64], [-1.0f32, -1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.5f32, -0.5f32])
+            let attrs = [
+                make_attr_i("align_corners", 0i64),
+                OnnxAttr { name: "mode", s_val: "bilinear", i_val: 0i64, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: false, has_f: false },
+                OnnxAttr { name: "padding_mode", s_val: "zeros", i_val: 0i64, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: false, has_f: false },
+            ]
+            let y = run_single_node("GridSample", [x, g], ["Y"], attrs)?
+            let expected = [0.0f32, 5.5f32, 2.75f32, 3.5f32]
+            assert(y[0].data.len() == expected.len())
+            for i in 0u64..expected.len() { assert(heron_close(y[0].data[i], expected[i])) }
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx GatherElements Tile Log Sign And Not" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let data = onnx_test_operand("D", [1u64, 2u64, 3u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])
+            let idx = onnx_test_operand("I", [1u64, 2u64, 3u64], [0.0f32, 2.0f32, 1.0f32, 1.0f32, 0.0f32, 2.0f32])
+            let g = run_single_node("GatherElements", [data, idx], ["Y"], [make_attr_i("axis", 2i64)])?
+            let expected_g = [1.0f32, 3.0f32, 2.0f32, 5.0f32, 4.0f32, 6.0f32]
+            for i in 0u64..expected_g.len() { assert(heron_close(g[0].data[i], expected_g[i])) }
+
+            let tile_in = onnx_test_operand("T", [2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+            let reps = onnx_test_operand("R", [2u64], [2.0f32, 3.0f32])
+            let tiled = run_single_node("Tile", [tile_in, reps], ["Y"], [])?
+            assert(tiled[0].dims[0] == 4u64 && tiled[0].dims[1] == 6u64)
+            assert(heron_close(tiled[0].data[0], 1.0f32) && heron_close(tiled[0].data[5], 2.0f32) && heron_close(tiled[0].data[6], 3.0f32) && heron_close(tiled[0].data[23], 4.0f32))
+
+            let logs = run_single_node("Log", [onnx_test_operand("L", [2u64], [1.0f32, 2.7182817f32])], ["Y"], [])?
+            assert(heron_close(logs[0].data[0], 0.0f32) && heron_close(logs[0].data[1], 1.0f32))
+            let signs = run_single_node("Sign", [onnx_test_operand("S", [3u64], [-2.0f32, 0.0f32, 4.0f32])], ["Y"], [])?
+            assert(heron_close(signs[0].data[0], -1.0f32) && heron_close(signs[0].data[1], 0.0f32) && heron_close(signs[0].data[2], 1.0f32))
+            let inverted = run_single_node("Not", [onnx_test_operand("N", [2u64], [0.0f32, 1.0f32])], ["Y"], [])?
+            assert(heron_close(inverted[0].data[0], 1.0f32) && heron_close(inverted[0].data[1], 0.0f32))
+            let both = run_single_node("And", [onnx_test_operand("A", [2u64], [1.0f32, 1.0f32]), onnx_test_operand("B", [2u64], [1.0f32, 0.0f32])], ["Y"], [])?
+            assert(heron_close(both[0].data[0], 1.0f32) && heron_close(both[0].data[1], 0.0f32))
+        } catch { _ => assert(false) }
+    }
+}

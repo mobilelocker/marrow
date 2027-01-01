@@ -1,0 +1,438 @@
+/// Heron layout model: preprocess, ONNX decode, and docling cluster post-processing.
+namespace marrow_vision
+
+pub const HERON_SIZE: u64 = 640u64
+pub const HERON_SCORE_THRESHOLD: f32 = 0.3f32
+pub const HERON_NUM_CLASSES: u64 = 17u64
+pub const HERON_NUM_QUERIES: u64 = 300u64
+
+pub struct HeronDetection {
+    pub label_id: i64
+    pub label: str
+    pub score: f32
+    pub l: f32
+    pub t: f32
+    pub r: f32
+    pub b: f32
+}
+
+pub struct HeronCluster {
+    pub id: i64
+    pub label: str
+    pub score: f32
+    pub l: f32
+    pub t: f32
+    pub r: f32
+    pub b: f32
+    pub children: Vec<i64>
+}
+
+pub struct HeronPageResult {
+    pub detections: Vec<HeronDetection>
+    pub clusters: Vec<HeronCluster>
+    pub layout_score: f32
+}
+
+pub fn heron_label_name(label_id: i64) -> str {
+    if label_id == 0i64 { "caption" }
+    else if label_id == 1i64 { "footnote" }
+    else if label_id == 2i64 { "formula" }
+    else if label_id == 3i64 { "list_item" }
+    else if label_id == 4i64 { "page_footer" }
+    else if label_id == 5i64 { "page_header" }
+    else if label_id == 6i64 { "picture" }
+    else if label_id == 7i64 { "section_header" }
+    else if label_id == 8i64 { "table" }
+    else if label_id == 9i64 { "text" }
+    else if label_id == 10i64 { "title" }
+    else if label_id == 11i64 { "document_index" }
+    else if label_id == 12i64 { "code" }
+    else if label_id == 13i64 { "checkbox_selected" }
+    else if label_id == 14i64 { "checkbox_unselected" }
+    else if label_id == 15i64 { "form" }
+    else if label_id == 16i64 { "key_value_region" }
+    else { "text" }
+}
+
+fn heron_confidence_threshold(label: str) -> f32 {
+    if label == "section_header" || label == "title" || label == "code" ||
+       label == "checkbox_selected" || label == "checkbox_unselected" ||
+       label == "form" || label == "key_value_region" || label == "document_index" {
+        0.45f32
+    } else {
+        0.5f32
+    }
+}
+
+fn heron_is_wrapper(label: str) -> bool {
+    label == "form" || label == "key_value_region" || label == "table" || label == "document_index"
+}
+
+fn heron_is_special(label: str) -> bool {
+    heron_is_wrapper(label) || label == "picture"
+}
+
+fn heron_area(c: view HeronCluster) -> f32 {
+    let w = c.r - c.l
+    let h = c.b - c.t
+    if w <= 0.0f32 || h <= 0.0f32 { 0.0f32 } else { w * h }
+}
+
+fn heron_inter(a: view HeronCluster, b: view HeronCluster) -> f32 {
+    let l = if a.l > b.l { a.l } else { b.l }
+    let t = if a.t > b.t { a.t } else { b.t }
+    let r = if a.r < b.r { a.r } else { b.r }
+    let btm = if a.b < b.b { a.b } else { b.b }
+    let w = r - l
+    let h = btm - t
+    if w <= 0.0f32 || h <= 0.0f32 { 0.0f32 } else { w * h }
+}
+
+fn heron_iou(a: view HeronCluster, b: view HeronCluster) -> f32 {
+    let inter = heron_inter(a, b)
+    let uni = heron_area(a) + heron_area(b) - inter
+    if uni <= 0.0f32 { 0.0f32 } else { inter / uni }
+}
+
+fn heron_ios(a: view HeronCluster, b: view HeronCluster) -> f32 {
+    let area = heron_area(a)
+    if area <= 0.0f32 { 0.0f32 } else { heron_inter(a, b) / area }
+}
+
+fn heron_overlaps(a: view HeronCluster, b: view HeronCluster) -> bool {
+    heron_iou(a, b) > 0.8f32 || heron_ios(a, b) > 0.8f32 || heron_ios(b, a) > 0.8f32
+}
+
+fn heron_clip(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn heron_triangle(x: f32) -> f32 {
+    let ax = std.f32.abs(x)
+    if ax < 1.0f32 { 1.0f32 - ax } else { 0.0f32 }
+}
+
+fn heron_resize_bilinear(rgb: [u8], width: u64, height: u64) -> Vec<f32> fails { marrow_core.MarrowError } {
+    if width == 0u64 || height == 0u64 || rgb.len() != width * height * 3u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "Heron expects packed RGB with matching width and height" }
+    }
+    let scale_x = width.to_f32() / HERON_SIZE.to_f32()
+    let scale_y = height.to_f32() / HERON_SIZE.to_f32()
+    let support_x = if scale_x > 1.0f32 { scale_x } else { 1.0f32 }
+    let support_y = if scale_y > 1.0f32 { scale_y } else { 1.0f32 }
+    let out = Vec.with_capacity<f32>(3u64 * HERON_SIZE * HERON_SIZE)
+    for c in 0u64..3u64 {
+        for y in 0u64..HERON_SIZE {
+            let cy = (y.to_f32() + 0.5f32) * scale_y
+            let y0 = std.f32.floor(cy - support_y + 0.5f32).to_i64()
+            let y1 = std.f32.floor(cy + support_y + 0.5f32).to_i64()
+            let iy0 = if y0 < 0i64 { 0i64 } else { y0 }
+            let iy1 = if y1 > height.to_i64() { height.to_i64() } else { y1 }
+            for x in 0u64..HERON_SIZE {
+                let cx = (x.to_f32() + 0.5f32) * scale_x
+                let x0 = std.f32.floor(cx - support_x + 0.5f32).to_i64()
+                let x1 = std.f32.floor(cx + support_x + 0.5f32).to_i64()
+                let ix0 = if x0 < 0i64 { 0i64 } else { x0 }
+                let ix1 = if x1 > width.to_i64() { width.to_i64() } else { x1 }
+                let acc = 0.0f32
+                let wsum = 0.0f32
+                for iy in iy0..iy1 {
+                    let wy = if scale_y > 1.0f32 { heron_triangle((iy.to_f32() + 0.5f32 - cy) / support_y) } else { heron_triangle(iy.to_f32() + 0.5f32 - cy) }
+                    if wy == 0.0f32 { continue }
+                    for ix in ix0..ix1 {
+                        let wx = if scale_x > 1.0f32 { heron_triangle((ix.to_f32() + 0.5f32 - cx) / support_x) } else { heron_triangle(ix.to_f32() + 0.5f32 - cx) }
+                        let w = wy * wx
+                        acc += rgb[((iy.to_u64() * width + ix.to_u64()) * 3u64) + c].to_f32() * w
+                        wsum += w
+                    }
+                }
+                let pix = if wsum > 0.0f32 { acc / wsum } else { 0.0f32 }
+                let rounded = std.f32.round(pix)
+                out.push(if rounded < 0.0f32 { 0.0f32 } else if rounded > 255.0f32 { 255.0f32 } else { rounded })
+            }
+        }
+    }
+    out
+}
+
+/// Resize an RGB page to the Heron 640x640 uint8-range tensor and keep original size.
+pub fn heron_preprocess(rgb: [u8], width: u64, height: u64) -> (marrow_io.OnnxTensor, marrow_io.OnnxTensor) fails { marrow_core.MarrowError } {
+    let pixels = heron_resize_bilinear(rgb, width, height)?
+    let images = marrow_io.OnnxTensor { name: "images", dims: [1u64, 3u64, HERON_SIZE, HERON_SIZE], data: move pixels }
+    let sizes = marrow_io.OnnxTensor { name: "orig_target_sizes", dims: [1u64, 2u64], data: [width.to_f32(), height.to_f32()] }
+    (images, sizes)
+}
+
+fn heron_decode(
+    labels: view marrow_io.OnnxTensor,
+    boxes: view marrow_io.OnnxTensor,
+    scores: view marrow_io.OnnxTensor,
+    width: u64,
+    height: u64,
+    score_threshold: f32,
+) -> Vec<HeronDetection> fails { marrow_core.MarrowError } {
+    if labels.data.len() < HERON_NUM_QUERIES || scores.data.len() < HERON_NUM_QUERIES || boxes.data.len() < HERON_NUM_QUERIES * 4u64 {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "Heron ONNX outputs must contain 300 queries" }
+    }
+    let dets = Vec.new<HeronDetection>()
+    let page_w = width.to_f32()
+    let page_h = height.to_f32()
+    for i in 0u64..HERON_NUM_QUERIES {
+        let score = scores.data[i]
+        if score < score_threshold { continue }
+        let label_id = labels.data[i].to_i64()
+        let l = heron_clip(boxes.data[i * 4u64], 0.0f32, page_w)
+        let t = heron_clip(boxes.data[i * 4u64 + 1u64], 0.0f32, page_h)
+        let r = heron_clip(boxes.data[i * 4u64 + 2u64], 0.0f32, page_w)
+        let b = heron_clip(boxes.data[i * 4u64 + 3u64], 0.0f32, page_h)
+        dets.push(HeronDetection {
+            label_id: label_id, label: heron_label_name(label_id), score: score, l: l, t: t, r: r, b: b,
+        })
+    }
+    dets
+}
+
+fn heron_from_det(id: i64, d: view HeronDetection) -> HeronCluster {
+    HeronCluster { id: id, label: d.label.clone(), score: d.score, l: d.l, t: d.t, r: d.r, b: d.b, children: Vec.new<i64>() }
+}
+
+fn heron_prefer(candidate: view HeronCluster, other: view HeronCluster, area_threshold: f32, conf_threshold: f32) -> bool {
+    if candidate.label == "list_item" && other.label == "text" {
+        let ratio = if heron_area(other) <= 0.0f32 { 0.0f32 } else { heron_area(candidate) / heron_area(other) }
+        if std.f32.abs(1.0f32 - ratio) < 0.2f32 { return true }
+    }
+    if candidate.label == "code" && heron_ios(other, candidate) > 0.8f32 { return true }
+    let area_ratio = if heron_area(other) <= 0.0f32 { 0.0f32 } else { heron_area(candidate) / heron_area(other) }
+    let conf_diff = other.score - candidate.score
+    if area_ratio <= area_threshold && conf_diff > conf_threshold { return false }
+    true
+}
+
+fn heron_select_best(group: [HeronCluster], area_threshold: f32, conf_threshold: f32) -> HeronCluster {
+    let current = heron_clone_cluster(group[0])
+    let found = false
+    for i in 0u64..group.len() {
+        let candidate = heron_clone_cluster(group[i])
+        let ok = true
+        for j in 0u64..group.len() {
+            if i == j { continue }
+            if !heron_prefer(candidate, group[j], area_threshold, conf_threshold) { ok = false }
+        }
+        if ok {
+            if !found {
+                current = candidate
+                found = true
+            } else if heron_area(candidate) > heron_area(current) && (current.score - candidate.score) <= conf_threshold {
+                current = candidate
+            }
+        }
+    }
+    current
+}
+
+fn heron_remove_overlaps(clusters: [HeronCluster], area_threshold: f32, conf_threshold: f32) -> Vec<HeronCluster> {
+    let n = clusters.len()
+    let parent = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { parent.push(i) }
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if heron_overlaps(clusters[i], clusters[j]) {
+                let a = i
+                let b = j
+                while parent[a] != a { a = parent[a] }
+                while parent[b] != b { b = parent[b] }
+                if a != b { parent[b] = a }
+            }
+        }
+    }
+    let out = Vec.new<HeronCluster>()
+    let seen = Vec.with_capacity<bool>(n)
+    for _i in 0u64..n { seen.push(false) }
+    for i in 0u64..n {
+        let root = i
+        while parent[root] != root { root = parent[root] }
+        if seen[root] { continue }
+        seen[root] = true
+        let group = Vec.new<HeronCluster>()
+        for j in 0u64..n {
+            let r = j
+            while parent[r] != r { r = parent[r] }
+            if r == root { group.push(heron_clone_cluster(clusters[j])) }
+        }
+        out.push(heron_select_best(group.view_of(), area_threshold, conf_threshold))
+    }
+    out
+}
+
+fn heron_drop_coincident(losers: [HeronCluster], winners: [HeronCluster]) -> Vec<i64> {
+    let drop = Vec.new<i64>()
+    for i in 0u64..losers.len() {
+        for j in 0u64..winners.len() {
+            if heron_iou(losers[i], winners[j]) > 0.8f32 && (losers[i].score - winners[j].score) < 0.1f32 {
+                drop.push(losers[i].id)
+            }
+        }
+    }
+    drop
+}
+
+fn heron_contains_id(ids: [i64], id: i64) -> bool {
+    for i in 0u64..ids.len() { if ids[i] == id { return true } }
+    false
+}
+
+fn heron_clone_cluster(c: view HeronCluster) -> HeronCluster {
+    let kids = Vec.new<i64>()
+    for i in 0u64..c.children.len() { kids.push(c.children[i]) }
+    HeronCluster { id: c.id, label: c.label.clone(), score: c.score, l: c.l, t: c.t, r: c.r, b: c.b, children: move kids }
+}
+
+/// Apply docling LayoutPostprocessor cluster rules with skip_cell_assignment.
+pub fn heron_postprocess(detections: [HeronDetection], width: u64, height: u64) -> Vec<HeronCluster> {
+    let regular0 = Vec.new<HeronCluster>()
+    let pictures0 = Vec.new<HeronCluster>()
+    let tables0 = Vec.new<HeronCluster>()
+    let containers0 = Vec.new<HeronCluster>()
+    let page_area = width.to_f32() * height.to_f32()
+    for i in 0u64..detections.len() {
+        let d = detections[i]
+        let raw = d.label.clone()
+        let special_raw = heron_is_special(raw.clone())
+        if special_raw {
+            if d.score < heron_confidence_threshold(raw.clone()) { continue }
+        } else if d.score < heron_confidence_threshold(raw.clone()) {
+            continue
+        }
+        let label = if raw == "title" { "section_header" } else { raw.clone() }
+        let cluster = HeronCluster {
+            id: i.to_i64(), label: label.clone(), score: d.score, l: d.l, t: d.t, r: d.r, b: d.b, children: Vec.new<i64>(),
+        }
+        if label == "picture" {
+            if page_area > 0.0f32 && heron_area(cluster) / page_area > 0.90f32 { continue }
+            pictures0.push(cluster)
+        } else if label == "table" || label == "document_index" {
+            tables0.push(cluster)
+        } else if label == "form" || label == "key_value_region" {
+            containers0.push(cluster)
+        } else {
+            regular0.push(cluster)
+        }
+    }
+    let regular = heron_remove_overlaps(regular0.view_of(), 1.3f32, 0.05f32)
+    let pictures = heron_remove_overlaps(pictures0.view_of(), 2.0f32, 0.3f32)
+    let tables = heron_remove_overlaps(tables0.view_of(), 2.0f32, 0.2f32)
+    let containers = heron_remove_overlaps(containers0.view_of(), 2.0f32, 0.2f32)
+    let doc_idx = Vec.new<HeronCluster>()
+    let table_only = Vec.new<HeronCluster>()
+    for i in 0u64..tables.len() {
+        if tables[i].label == "document_index" { doc_idx.push(heron_clone_cluster(tables[i])) }
+        else { table_only.push(heron_clone_cluster(tables[i])) }
+    }
+    let drop = heron_drop_coincident(table_only.view_of(), doc_idx.view_of())
+    let pic_winners = Vec.new<HeronCluster>()
+    for i in 0u64..tables.len() { pic_winners.push(heron_clone_cluster(tables[i])) }
+    let drop_pic = heron_drop_coincident(pictures.view_of(), pic_winners.view_of())
+    for i in 0u64..drop_pic.len() { drop.push(drop_pic[i]) }
+    let surviving = Vec.new<HeronCluster>()
+    for i in 0u64..pictures.len() { if !heron_contains_id(drop.view_of(), pictures[i].id) { surviving.push(heron_clone_cluster(pictures[i])) } }
+    for i in 0u64..tables.len() { if !heron_contains_id(drop.view_of(), tables[i].id) { surviving.push(heron_clone_cluster(tables[i])) } }
+    let drop_c = heron_drop_coincident(containers.view_of(), surviving.view_of())
+    for i in 0u64..drop_c.len() { drop.push(drop_c[i]) }
+
+    let special = Vec.new<HeronCluster>()
+    for i in 0u64..pictures.len() { if !heron_contains_id(drop.view_of(), pictures[i].id) { special.push(heron_clone_cluster(pictures[i])) } }
+    for i in 0u64..tables.len() { if !heron_contains_id(drop.view_of(), tables[i].id) { special.push(heron_clone_cluster(tables[i])) } }
+    for i in 0u64..containers.len() { if !heron_contains_id(drop.view_of(), containers[i].id) { special.push(heron_clone_cluster(containers[i])) } }
+
+    let contained = Vec.new<i64>()
+    for s in 0u64..special.len() {
+        if special[s].label == "table" || special[s].label == "document_index" || special[s].label == "picture" {
+            for r in 0u64..regular.len() {
+                if heron_ios(regular[r], special[s]) > 0.8f32 {
+                    special[s].children.push(regular[r].id)
+                    contained.push(regular[r].id)
+                }
+            }
+        }
+    }
+    let out = Vec.new<HeronCluster>()
+    for r in 0u64..regular.len() {
+        if !heron_contains_id(contained.view_of(), regular[r].id) { out.push(heron_clone_cluster(regular[r])) }
+    }
+    for i in 0u64..special.len() { out.push(heron_clone_cluster(special[i])) }
+    out
+}
+
+fn heron_clone_tensor(t: view marrow_io.OnnxTensor) -> marrow_io.OnnxTensor {
+    let dims = Vec.new<u64>()
+    for i in 0u64..t.dims.len() { dims.push(t.dims[i]) }
+    let data = Vec.new<f32>()
+    for i in 0u64..t.data.len() { data.push(t.data[i]) }
+    marrow_io.OnnxTensor { name: t.name.clone(), dims: move dims, data: move data }
+}
+
+fn heron_find_output(outs: [marrow_io.OnnxTensor], name: str) -> Option<marrow_io.OnnxTensor> {
+    for i in 0u64..outs.len() {
+        if outs[i].name == name { return .Some(heron_clone_tensor(outs[i])) }
+    }
+    if name == "labels" && outs.len() >= 1u64 { return .Some(heron_clone_tensor(outs[0])) }
+    if name == "boxes" && outs.len() >= 2u64 { return .Some(heron_clone_tensor(outs[1])) }
+    if name == "scores" && outs.len() >= 3u64 { return .Some(heron_clone_tensor(outs[2])) }
+    .None
+}
+
+/// Run Heron on one RGB page. `dpi` is accepted for the serve contract and unused by the model.
+pub fn heron_run_page(
+    prog: view marrow_io.OnnxProgram,
+    rgb: [u8],
+    width: u64,
+    height: u64,
+    dpi: f32,
+    score_threshold: f32,
+) -> HeronPageResult needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let _dpi = dpi
+    let (images, sizes) = heron_preprocess(rgb, width, height)?
+    let outs = marrow_io.run_onnx_f32(prog, [images, sizes])?
+    let .Some(labels) = heron_find_output(outs.view_of(), "labels") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing labels" } }
+    let .Some(boxes) = heron_find_output(outs.view_of(), "boxes") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing boxes" } }
+    let .Some(scores) = heron_find_output(outs.view_of(), "scores") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing scores" } }
+    let detections = heron_decode(labels, boxes, scores, width, height, score_threshold)?
+    let clusters = heron_postprocess(detections.view_of(), width, height)
+    let layout_score = 0.0f32
+    if !clusters.is_empty() {
+        let sum = 0.0f32
+        for i in 0u64..clusters.len() { sum += clusters[i].score }
+        layout_score = sum / clusters.len().to_f32()
+    }
+    HeronPageResult { detections: move detections, clusters: move clusters, layout_score: layout_score }
+}
+
+/// GPU-resident Heron page run. Activations stay on device except for the final decode tensors.
+pub fn heron_run_page_device(
+    prog: view marrow_io.OnnxProgram,
+    rgb: [u8],
+    width: u64,
+    height: u64,
+    dpi: f32,
+    score_threshold: f32,
+    target: marrow_core.Device,
+) -> HeronPageResult needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if target == marrow_core.Device.Cpu {
+        return heron_run_page(prog, rgb, width, height, dpi, score_threshold)?
+    }
+    let _dpi = dpi
+    let (images, sizes) = heron_preprocess(rgb, width, height)?
+    let outs = marrow_io.run_onnx_device(prog, [images, sizes], target)?
+    let .Some(labels) = heron_find_output(outs.view_of(), "labels") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing labels" } }
+    let .Some(boxes) = heron_find_output(outs.view_of(), "boxes") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing boxes" } }
+    let .Some(scores) = heron_find_output(outs.view_of(), "scores") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing scores" } }
+    let detections = heron_decode(labels, boxes, scores, width, height, score_threshold)?
+    let clusters = heron_postprocess(detections.view_of(), width, height)
+    let layout_score = 0.0f32
+    if !clusters.is_empty() {
+        let sum = 0.0f32
+        for i in 0u64..clusters.len() { sum += clusters[i].score }
+        layout_score = sum / clusters.len().to_f32()
+    }
+    HeronPageResult { detections: move detections, clusters: move clusters, layout_score: layout_score }
+}

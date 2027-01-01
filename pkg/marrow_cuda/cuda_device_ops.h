@@ -55,6 +55,7 @@ typedef struct {
     CUfunction dfn_index_copy;
     CUfunction dfn_scatter_add;
     CUfunction dfn_topk;
+    CUfunction dfn_grid_sample;
     CUfunction dfn_adamw_typed;
     CUfunction dfn_adamw8bit;
     CUfunction dfn_ozaki_gemm_nt;
@@ -164,6 +165,7 @@ static int32_t dev_ensure_init(void) {
     lr |= dev_load_fn(&g_ops.dfn_index_copy, "d_index_copy_typed");
     lr |= dev_load_fn(&g_ops.dfn_scatter_add, "d_scatter_add_f32");
     lr |= dev_load_fn(&g_ops.dfn_topk, "d_topk_f32");
+    lr |= dev_load_fn(&g_ops.dfn_grid_sample, "d_grid_sampler_2d_f32");
     lr |= dev_load_fn(&g_ops.dfn_adamw_typed, "d_adamw_typed");
     lr |= dev_load_fn(&g_ops.dfn_sgd_typed, "d_sgd_typed");
     lr |= dev_load_fn(&g_ops.dfn_norm_sq, "d_norm_sq_f32");
@@ -1240,6 +1242,22 @@ MARROW_API int32_t marrow_cuda_dev_exec(
             void* params[8] = { &xf, &ov, &oi, &outer, &dim_size, &k, &inner, &largest };
             dev_launch_1d(g_ops.dfn_topk, outer * inner, params);
             if (dtype_code != 0) dev_downcast_f32(ov, ptrs[1], out_n, dtype_code);
+            return 0;
+        }
+        case 74: { /* GRID_SAMPLE_2D */
+            if (n_ptrs < 3 || n_ints < 9) return -1;
+            uint64_t batch = (uint64_t)ints[0], channels = (uint64_t)ints[1], ih = (uint64_t)ints[2], iw = (uint64_t)ints[3];
+            uint64_t oh = (uint64_t)ints[4], ow = (uint64_t)ints[5];
+            int32_t ac = (int32_t)ints[6], pad = (int32_t)ints[7], mode = (int32_t)ints[8];
+            uint64_t in_n = batch * channels * ih * iw, grid_n = batch * oh * ow * 2u, out_n = batch * channels * oh * ow;
+            size_t need = dev_align256((size_t)(in_n + grid_n + out_n) * 4);
+            if (dtype_code != 0 && dev_scratch_reserve(need) != 0) return -12;
+            uint64_t xf = dev_upcast_f32(ptrs[0], in_n, dtype_code);
+            uint64_t gf = dev_upcast_f32(ptrs[1], grid_n, dtype_code);
+            uint64_t yf = (dtype_code == 0) ? ptrs[2] : dev_scratch_alloc((size_t)out_n * 4);
+            void* params[12] = { &xf, &gf, &yf, &batch, &channels, &ih, &iw, &oh, &ow, &ac, &pad, &mode };
+            dev_launch_1d(g_ops.dfn_grid_sample, out_n, params);
+            if (dtype_code != 0) dev_downcast_f32(yf, ptrs[2], out_n, dtype_code);
             return 0;
         }
         case 64: { /* ADAMW8BIT_STEP */

@@ -1,0 +1,12 @@
+/// Run the pinned Heron ONNX layout model on one RGB page.
+Package {
+    name: "heron_run"
+    version: "0.3.10"
+    entry: "heron_run.main"
+    caps: [.Stdio, .Fs, .Env]
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_io" }
+        Dep { name: "marrow_vision" }
+    ]
+}

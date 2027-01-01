@@ -1,0 +1,183 @@
+/// ONNX operators required by the Heron RT-DETRv2 graph (`caps: []`, zero `unsafe`).
+namespace marrow_io
+
+fn onnx_text_or(node: view OnnxNode, key: str, fallback: str) -> str {
+    for i in 0u64..node.attrs.len() {
+        if node.attrs[i].name == key && !node.attrs[i].s_val.is_empty() { return node.attrs[i].s_val.clone() }
+    }
+    fallback.clone()
+}
+
+fn onnx_grid_padding_mode(name: str) -> i64 fails { marrow_core.MarrowError } {
+    if name == "zeros" || name.is_empty() { return 0i64 }
+    if name == "border" { return 1i64 }
+    if name == "reflection" { return 2i64 }
+    fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX GridSample padding_mode ${name}" }
+}
+
+fn onnx_grid_interp_mode(name: str) -> i64 fails { marrow_core.MarrowError } {
+    if name == "nearest" { return 0i64 }
+    if name == "bilinear" || name == "linear" || name.is_empty() { return 1i64 }
+    fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX GridSample mode ${name}" }
+}
+
+fn onnx_tile(x: view OnnxTensor, repeats: [i64], name: str) -> OnnxTensor fails { marrow_core.MarrowError } {
+    if repeats.len() != x.dims.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Tile repeats rank mismatch" }
+    }
+    let dims = Vec.with_capacity<u64>(x.dims.len())
+    let total = 1u64
+    for i in 0u64..x.dims.len() {
+        if repeats[i] <= 0i64 { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Tile repeat must be positive" } }
+        dims.push(x.dims[i] * repeats[i].to_u64())
+        total *= dims[i]
+    }
+    let in_strides = Vec.with_capacity<u64>(x.dims.len())
+    let out_strides = Vec.with_capacity<u64>(dims.len())
+    for _i in 0u64..x.dims.len() { in_strides.push(1u64); out_strides.push(1u64) }
+    let acc_in = 1u64
+    let acc_out = 1u64
+    let d = x.dims.len()
+    while d > 0u64 {
+        d -= 1u64
+        in_strides[d] = acc_in
+        out_strides[d] = acc_out
+        acc_in *= x.dims[d]
+        acc_out *= dims[d]
+    }
+    let data = Vec.with_capacity<f32>(total)
+    for linear in 0u64..total {
+        let rem = linear
+        let src = 0u64
+        for ax in 0u64..dims.len() {
+            let coord = rem / out_strides[ax]
+            rem = rem % out_strides[ax]
+            src += (coord % x.dims[ax]) * in_strides[ax]
+        }
+        data.push(x.data[src])
+    }
+    OnnxTensor { name: name.clone(), dims: move dims, data: move data, integral: x.integral }
+}
+
+fn onnx_gather_elements(x: view OnnxTensor, idx: view OnnxTensor, axis_raw: i64, name: str) -> OnnxTensor fails { marrow_core.MarrowError } {
+    if x.dims.len() != idx.dims.len() {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX GatherElements rank mismatch" }
+    }
+    let axis = onnx_axis(axis_raw, x.dims.len())?
+    for i in 0u64..x.dims.len() {
+        if i != axis && x.dims[i] != idx.dims[i] {
+            fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX GatherElements shape mismatch" }
+        }
+    }
+    let rank = x.dims.len()
+    let strides = Vec.with_capacity<u64>(rank)
+    for _i in 0u64..rank { strides.push(1u64) }
+    let acc = 1u64
+    let d = rank
+    while d > 0u64 {
+        d -= 1u64
+        strides[d] = acc
+        acc *= x.dims[d]
+    }
+    let out_n = 1u64
+    for i in 0u64..rank { out_n *= idx.dims[i] }
+    let data = Vec.with_capacity<f32>(out_n)
+    for linear in 0u64..out_n {
+        let rem = linear
+        let src = 0u64
+        let coords = Vec.with_capacity<u64>(rank)
+        let out_strides = Vec.with_capacity<u64>(rank)
+        for _i in 0u64..rank { out_strides.push(1u64); coords.push(0u64) }
+        let oacc = 1u64
+        let od = rank
+        while od > 0u64 {
+            od -= 1u64
+            out_strides[od] = oacc
+            oacc *= idx.dims[od]
+        }
+        rem = linear
+        for ax in 0u64..rank {
+            coords[ax] = rem / out_strides[ax]
+            rem = rem % out_strides[ax]
+        }
+        let gathered = idx.data[linear].to_i64()
+        let pos = if gathered < 0i64 { gathered + x.dims[axis].to_i64() } else { gathered }
+        if pos < 0i64 || pos.to_u64() >= x.dims[axis] {
+            fail marrow_core.MarrowError.OutOfBounds { index: gathered, size: x.dims[axis] }
+        }
+        coords[axis] = pos.to_u64()
+        for ax in 0u64..rank { src += coords[ax] * strides[ax] }
+        data.push(x.data[src])
+    }
+    let dims = Vec.with_capacity<u64>(rank)
+    for i in 0u64..rank { dims.push(idx.dims[i]) }
+    OnnxTensor { name: name.clone(), dims: move dims, data: move data, integral: x.integral }
+}
+
+fn onnx_unary_map(x: view OnnxTensor, op: str, name: str) -> OnnxTensor {
+    let data = Vec.with_capacity<f32>(x.data.len())
+    for i in 0u64..x.data.len() {
+        let v = x.data[i]
+        if op == "Log" { data.push(std.f32.ln(v)) }
+        else if op == "Sign" { data.push(if v > 0.0f32 { 1.0f32 } else if v < 0.0f32 { -1.0f32 } else { 0.0f32 }) }
+        else { data.push(if v == 0.0f32 { 1.0f32 } else { 0.0f32 }) }
+    }
+    let dims = Vec.with_capacity<u64>(x.dims.len())
+    for i in 0u64..x.dims.len() { dims.push(x.dims[i]) }
+    let integral = op == "Sign" || op == "Not"
+    OnnxTensor { name: name.clone(), dims: move dims, data: move data, integral: integral }
+}
+
+fn onnx_logic_and(a: view OnnxTensor, b: view OnnxTensor, name: str) -> OnnxTensor fails { marrow_core.MarrowError } {
+    let y = onnx_compute_broadcast_f32(a, b, "Mul")?
+    let data = Vec.with_capacity<f32>(y.data.len())
+    for i in 0u64..y.data.len() { data.push(if y.data[i] != 0.0f32 { 1.0f32 } else { 0.0f32 }) }
+    OnnxTensor { name: name.clone(), dims: move y.dims, data: move data, integral: true }
+}
+
+fn onnx_eval_heron_cpu(
+    prog: view OnnxProgram,
+    inputs: [OnnxTensor],
+    mut env: Map<str, OnnxTensor>,
+    node: view OnnxNode,
+    out_name: str,
+    mut ctx: marrow_core.Context,
+) -> bool needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let op = node.op_type.clone()
+    if op == "Log" || op == "Sign" || op == "Not" {
+        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing ${op} input" } }
+        env.insert(out_name.clone(), onnx_unary_map(x, op, out_name.clone()))
+        return true
+    }
+    if op == "And" {
+        let .Some(a) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing And lhs" } }
+        let .Some(b) = onnx_lookup(env, prog, inputs, node.inputs[1u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing And rhs" } }
+        env.insert(out_name.clone(), onnx_logic_and(a, b, out_name.clone())?)
+        return true
+    }
+    if op == "Tile" {
+        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Tile input" } }
+        let .Some(rv) = onnx_lookup_i64(env, prog, inputs, node.inputs[1u64])? else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Tile repeats" } }
+        env.insert(out_name.clone(), onnx_tile(x, rv.view_of(), out_name.clone())?)
+        return true
+    }
+    if op == "GatherElements" {
+        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing GatherElements data" } }
+        let .Some(idx) = onnx_lookup(env, prog, inputs, node.inputs[1u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing GatherElements indices" } }
+        env.insert(out_name.clone(), onnx_gather_elements(x, idx, attr_i(node, "axis", 0i64), out_name.clone())?)
+        return true
+    }
+    if op == "GridSample" {
+        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing GridSample X" } }
+        let .Some(grid) = onnx_lookup(env, prog, inputs, node.inputs[1u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing GridSample grid" } }
+        let tx = ctx.from_f32_slice(x.data.view_of(), x.dims.view_of(), false)?
+        let tg = ctx.from_f32_slice(grid.data.view_of(), grid.dims.view_of(), false)?
+        let align = attr_i(node, "align_corners", 0i64) != 0i64
+        let pad = onnx_grid_padding_mode(onnx_text_or(node, "padding_mode", "zeros"))?
+        let mode = onnx_grid_interp_mode(onnx_text_or(node, "mode", "bilinear"))?
+        let ty = ctx.grid_sampler_2d_ex(tx, tg, align, pad, mode)?
+        env.insert(out_name.clone(), onnx_tensor_from_ctx(ctx, out_name.clone(), ty)?)
+        return true
+    }
+    false
+}

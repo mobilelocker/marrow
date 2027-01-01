@@ -24,6 +24,7 @@ pub struct OnnxTensor {
     pub name: str
     pub dims: Vec<u64>
     pub data: Vec<f32>
+    pub integral: bool = false
 }
 
 pub struct OnnxProgram {
@@ -225,7 +226,8 @@ fn parse_onnx_tensor(data: [u8], start: u64, end: u64) -> (OnnxTensor, Vec<i64>)
     } else {
         fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX initializer type ${data_type}" }
     }
-    (OnnxTensor { name: name, dims: move dims, data: move f_vals }, move i_vals)
+    let integral = data_type == 2i64 || data_type == 3i64 || data_type == 6i64 || data_type == 7i64 || data_type == 9i64
+    (OnnxTensor { name: name, dims: move dims, data: move f_vals, integral: integral }, move i_vals)
 }
 
 fn parse_onnx_attr(data: [u8], start: u64, end: u64) -> OnnxAttr fails { marrow_core.MarrowError } {
@@ -1241,7 +1243,8 @@ fn onnx_eval_node_ext(
             else if to_dt == 6i64 || to_dt == 7i64 || to_dt == 2i64 || to_dt == 3i64 || to_dt == 12i64 || to_dt == 13i64 { out_d.push(v.to_i64().to_f32()) }
             else { out_d.push(v) }
         }
-        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
+        let integral = to_dt == 9i64 || to_dt == 6i64 || to_dt == 7i64 || to_dt == 2i64 || to_dt == 3i64 || to_dt == 12i64 || to_dt == 13i64
+        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d, integral: integral })
         return true
     }
     if op == "Shape" {
@@ -1256,7 +1259,7 @@ fn onnx_eval_node_ext(
         let out_d = Vec.new<f32>()
         let di = s0
         while di < e0 { out_d.push(x.dims[di.to_u64()].to_f32()); di += 1i64 }
-        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: [out_d.len()], data: move out_d })
+        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: [out_d.len()], data: move out_d, integral: true })
         return true
     }
     if op == "ConstantOfShape" {
@@ -1334,6 +1337,7 @@ fn onnx_eval_node_ext(
         let kind = if op == "Mod" && attr_i(node, "fmod", 0i64) == 1i64 { "Fmod" } else { op }
         let res = onnx_compute_broadcast_f32(a, b, kind)?
         res.name = out_name.clone()
+        res.integral = op != "Mod" || (a.integral && b.integral)
         env.insert(out_name, move res)
         return true
     }
@@ -1559,7 +1563,7 @@ fn onnx_eval_node_ext(
         env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: onnx_shape_to_u64(odims.view_of()), data: move ovals })
         if node.outputs.len() >= 2u64 && !node.outputs[1u64].is_empty() {
             let iname = node.outputs[1u64].clone()
-            env.insert(iname.clone(), OnnxTensor { name: iname, dims: move odims, data: move oidxs })
+            env.insert(iname.clone(), OnnxTensor { name: iname, dims: move odims, data: move oidxs, integral: true })
         }
         return true
     }
@@ -1580,10 +1584,25 @@ fn onnx_eval_node_ext(
             }
             y.dims = onnx_change_rank(x, axes.view_of(), op == "Unsqueeze", supplied || !axes.is_empty())?
         }
+        y.integral = x.integral
         env.insert(out_name.clone(), move y)
         return true
     }
+    if onnx_eval_heron_cpu(prog, inputs, mut env, node, out_name.clone(), mut ctx)? {
+        return true
+    }
     false
+}
+
+fn onnx_integer_div(a: view OnnxTensor, b: view OnnxTensor) -> OnnxTensor fails { marrow_core.MarrowError } {
+    let y = onnx_compute_broadcast_f32(a, b, "Div")?
+    let data = Vec.with_capacity<f32>(y.data.len())
+    for i in 0u64..y.data.len() {
+        let q = y.data[i]
+        let whole = if q < 0.0f32 { -std.f32.floor(-q) } else { std.f32.floor(q) }
+        data.push(whole)
+    }
+    OnnxTensor { name: "", dims: move y.dims, data: move data, integral: true }
 }
 
 fn clone_onnx_tensor(t: view OnnxTensor) -> OnnxTensor {
@@ -1591,7 +1610,7 @@ fn clone_onnx_tensor(t: view OnnxTensor) -> OnnxTensor {
     for i in 0u64..t.dims.len() { nd.push(t.dims[i]) }
     let nf = Vec.with_capacity<f32>(t.data.len())
     for i in 0u64..t.data.len() { nf.push(t.data[i]) }
-    OnnxTensor { name: t.name.clone(), dims: move nd, data: move nf }
+    OnnxTensor { name: t.name.clone(), dims: move nd, data: move nf, integral: t.integral }
 }
 
 /// Check operator names without allocating input tensors or running the graph.
@@ -1612,6 +1631,7 @@ pub fn check_onnx_cpu_ops(prog: view OnnxProgram) fails { marrow_core.MarrowErro
             if op == "Expand" || op == "Where" || op == "Equal" || op == "Less" || op == "Greater" { continue }
             if op == "ReduceMax" || op == "Mod" || op == "Resize" { continue }
             if op == "Clip" || op == "Split" || op == "ReduceSum" || op == "ArgMax" || op == "TopK" { continue }
+            if op == "GridSample" || op == "GatherElements" || op == "Tile" || op == "Log" || op == "Sign" || op == "And" || op == "Not" { continue }
             fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX node ${i}: ${op}" }
         }
     }
@@ -1698,8 +1718,12 @@ fn onnx_eval_node_cpu(
         }
         let .Some(a) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing lhs" } }
         let .Some(b) = onnx_lookup(env, prog, inputs, node.inputs[1u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing rhs" } }
-        let res = onnx_compute_broadcast_f32(a, b, op)?
-        env.insert(out_name.clone(), OnnxTensor { name: out_name.clone(), dims: move res.dims, data: move res.data })
+        let res = if op == "Div" && a.integral && b.integral {
+            onnx_integer_div(a, b)?
+        } else {
+            onnx_compute_broadcast_f32(a, b, op)?
+        }
+        env.insert(out_name.clone(), OnnxTensor { name: out_name.clone(), dims: move res.dims, data: move res.data, integral: a.integral && b.integral && (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") })
         resident.insert(out_name.clone(), false)
     } else if op == "Relu" || op == "Sigmoid" || op == "Silu" || op == "Gelu" || op == "HardSwish" || op == "HardSigmoid" {
         let .Some(a) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing activation input" } }
@@ -1926,7 +1950,7 @@ pub fn run_onnx_device(
             }
             onnx_eval_node_cpu(prog, inputs, mut env, node, mut ctx, mut cpu_env, mut cpu_resident, true)?
             on_dev.insert(out_name, false)
-        } else if op == "Relu" || op == "Sigmoid" || op == "Silu" || op == "Gelu" || op == "Tanh" || op == "Erf" || op == "Sqrt" {
+        } else if op == "Relu" || op == "Sigmoid" || op == "Silu" || op == "Gelu" || op == "Tanh" || op == "Erf" || op == "Sqrt" || op == "Log" || op == "Sign" {
             let ta = onnx_ensure_dev(mut ctx, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), target)?
             let ty = if op == "Relu" { ctx.relu(ta)? }
                 else if op == "Sigmoid" { ctx.sigmoid(ta)? }
@@ -1934,6 +1958,8 @@ pub fn run_onnx_device(
                 else if op == "Gelu" { ctx.gelu(ta, onnx_gelu_tanh(node)?)? }
                 else if op == "Tanh" { ctx.tanh(ta)? }
                 else if op == "Erf" { ctx.erf(ta)? }
+                else if op == "Log" { ctx.log(ta)? }
+                else if op == "Sign" { ctx.sign(ta)? }
                 else { ctx.sqrt(ta)? }
             dev_env.insert(out_name.clone(), ty)
             on_dev.insert(out_name, true)
@@ -2332,6 +2358,52 @@ pub fn run_onnx_device(
             let ty = onnx_gpu_conv_transpose(mut ctx, tx, tw, b_opt, strides.view_of(), pads.view_of(), dilations.view_of(), output_padding.view_of(), attr_i(node, "group", 1i64))?
             dev_env.insert(out_name.clone(), ty)
             on_dev.insert(out_name, true)
+        } else if op == "GridSample" {
+            let tx = onnx_ensure_dev(mut ctx, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), target)?
+            let tg = onnx_ensure_dev(mut ctx, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[1u64].clone(), target)?
+            let align = attr_i(node, "align_corners", 0i64) != 0i64
+            let pad = onnx_grid_padding_mode(onnx_text_or(node, "padding_mode", "zeros"))?
+            let mode = onnx_grid_interp_mode(onnx_text_or(node, "mode", "bilinear"))?
+            let ty = ctx.grid_sampler_2d_ex(tx, tg, align, pad, mode)?
+            dev_env.insert(out_name.clone(), ty)
+            on_dev.insert(out_name, true)
+        } else if op == "Split" {
+            let in0 = node.inputs[0u64].clone()
+            let is_on = on_dev.lookup(in0.clone()) is .Some(true)
+            if is_on {
+                let tx = onnx_ensure_dev(mut ctx, prog, inputs, env, mut dev_env, mut on_dev, in0, target)?
+                let axis = onnx_axis(attr_i(node, "axis", 0i64), ctx.resolve_meta(tx)?.rank.to_u64())?
+                let dim_sz = ctx.resolve_meta(tx)?.shape[axis]
+                let sizes = Vec.new<u64>()
+                if node.inputs.len() >= 2u64 && !node.inputs[1u64].is_empty() {
+                    onnx_sync_to_cpu(mut ctx, mut env, dev_env, on_dev, node.inputs[1u64].clone())?
+                    if onnx_lookup_i64(env, prog, inputs, node.inputs[1u64].clone())? is .Some(st) {
+                        for i in 0u64..st.len() { sizes.push(st[i].to_u64()) }
+                    }
+                }
+                if sizes.is_empty() {
+                    let s_attr = attr_ints(node, "split")
+                    for i in 0u64..s_attr.len() { sizes.push(s_attr[i].to_u64()) }
+                }
+                if sizes.is_empty() {
+                    let n_out = node.outputs.len()
+                    let base = dim_sz / n_out
+                    let rem = dim_sz % n_out
+                    for i in 0u64..n_out { sizes.push(base + if i < rem { 1u64 } else { 0u64 }) }
+                }
+                let parts = ctx.split_with_sizes(tx, sizes.view_of(), axis.to_i64())?
+                for k in 0u64..parts.len() {
+                    if k < node.outputs.len() && !node.outputs[k].is_empty() {
+                        dev_env.insert(node.outputs[k].clone(), parts[k])
+                        on_dev.insert(node.outputs[k].clone(), true)
+                    }
+                }
+            } else {
+                onnx_eval_node_cpu(prog, inputs, mut env, node, mut ctx, mut cpu_env, mut cpu_resident, true)?
+                for oi in 0u64..node.outputs.len() {
+                    if !node.outputs[oi].is_empty() { on_dev.insert(node.outputs[oi].clone(), false) }
+                }
+            }
         } else if op == "Resize" {
             let .Some(x_dims) = onnx_tensor_dims_any(ctx, prog, inputs, env, dev_env, on_dev, node.inputs[0u64].clone())? else {
                 fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Resize X" }

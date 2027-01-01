@@ -1,0 +1,67 @@
+/// CLI: heron_run MODEL.onnx PAGE.rgb WIDTH HEIGHT [DPI]
+namespace heron_run
+
+fn parse_u64(text: str) -> u64 {
+    let n = 0u64
+    let bytes = std.bytes.of_str(text)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return n }
+        n = n * 10u64 + (b - 48u8).to_u64()
+    }
+    n
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 4u64 {
+        std.sys.Stdio.write_out("usage: heron_run MODEL.onnx PAGE.rgb WIDTH HEIGHT [DPI]\n") catch { _ => {} }
+        return 1u8
+    }
+    provide { marrow_core.Backend.CpuSimd } {
+        let model = std.sys.Fs.read(args[0].clone()) catch {
+            _ => {
+                std.sys.Stdio.write_out("failed to read model\n") catch { _ => {} }
+                return 1u8
+            }
+        }
+        let rgb = std.sys.Fs.read(args[1].clone()) catch {
+            _ => {
+                std.sys.Stdio.write_out("failed to read page\n") catch { _ => {} }
+                return 1u8
+            }
+        }
+        let width = parse_u64(args[2].clone())
+        let height = parse_u64(args[3].clone())
+        let dpi = if args.len() >= 5u64 { parse_u64(args[4].clone()).to_f32() } else { 72.0f32 }
+        let prog = marrow_io.load_onnx_bytes(model.view_of()) catch {
+            _ => {
+                std.sys.Stdio.write_out("failed to parse onnx\n") catch { _ => {} }
+                return 1u8
+            }
+        }
+        let t0 = std.perf.now_ns()
+        let result = marrow_vision.heron_run_page(prog, rgb.view_of(), width, height, dpi, marrow_vision.HERON_SCORE_THRESHOLD) catch {
+            _ => {
+                std.sys.Stdio.write_out("heron inference failed\n") catch { _ => {} }
+                return 1u8
+            }
+        }
+        let t1 = std.perf.now_ns()
+        let ms = (t1 - t0).to_f64() / 1000000.0f64
+        let ms_text = ""
+        std.text.push_f64(mut ms_text, ms, 3u8)
+        std.sys.Stdio.write_out("heron_ms=${ms_text} detections=${result.detections.len()} clusters=${result.clusters.len()}\n") catch { _ => {} }
+        for i in 0u64..result.detections.len() {
+            let d = result.detections[i]
+            let line = "det ${d.label_id} ${d.label} ${d.score} ${d.l} ${d.t} ${d.r} ${d.b}\n"
+            std.sys.Stdio.write_out(line) catch { _ => {} }
+        }
+        for i in 0u64..result.clusters.len() {
+            let c = result.clusters[i]
+            let line = "cluster ${c.label} ${c.score} ${c.l} ${c.t} ${c.r} ${c.b}\n"
+            std.sys.Stdio.write_out(line) catch { _ => {} }
+        }
+    }
+    0u8
+}

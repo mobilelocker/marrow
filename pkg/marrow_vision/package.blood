@@ -1,0 +1,10 @@
+/// Docling Heron layout detection on RGB pages (`caps: []`, zero `unsafe`).
+Package {
+    name: "marrow_vision"
+    version: "0.3.10"
+    caps: []
+    deps: [
+        Dep { name: "marrow_core" }
+        Dep { name: "marrow_io" }
+    ]
+}
