@@ -246,37 +246,60 @@ fn gemm_nn_packed(m: u64, n: u64, k: u64, alpha: f32, a: [f32], lda: u64, b: [f3
         let c_row = row * ldc
         for col in 0u64..n { c[c_row + col] = 0.0f32 }
     }
+    let bk: u64 = 32u64
     if m % 8u64 == 0u64 && n >= 8u64 {
-        let row = 0u64
-        while row < m {
-            let p = 0u64
-            while p < k {
+        let p0 = 0u64
+        while p0 < k {
+            let end = if p0 + bk < k { p0 + bk } else { k }
+            let row = 0u64
+            while row < m {
+                let dst = row * ldc
+                let src = row * lda
                 let j = 0u64
                 while j + 8u64 <= n {
-                    let bv = std.simd.f32x8.load_slice(b, p * ldb + j)
-                    let r = 0u64
-                    while r < 8u64 {
-                        let av = std.simd.f32x8.splat(alpha * a[(row + r) * lda + p])
-                        let dst = (row + r) * ldc + j
-                        let cv = std.simd.f32x8.load_slice(c, dst)
-                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(av, bv, cv), mut c, dst)
-                        r += 1u64
+                    let r0 = std.simd.f32x8.load_slice(c, dst + j)
+                    let r1 = std.simd.f32x8.load_slice(c, dst + ldc + j)
+                    let r2 = std.simd.f32x8.load_slice(c, dst + 2u64 * ldc + j)
+                    let r3 = std.simd.f32x8.load_slice(c, dst + 3u64 * ldc + j)
+                    let r4 = std.simd.f32x8.load_slice(c, dst + 4u64 * ldc + j)
+                    let r5 = std.simd.f32x8.load_slice(c, dst + 5u64 * ldc + j)
+                    let r6 = std.simd.f32x8.load_slice(c, dst + 6u64 * ldc + j)
+                    let r7 = std.simd.f32x8.load_slice(c, dst + 7u64 * ldc + j)
+                    for p in p0..end {
+                        let rhs = std.simd.f32x8.load_slice(b, p * ldb + j)
+                        let base = src + p
+                        r0 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base]), rhs, r0)
+                        r1 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + lda]), rhs, r1)
+                        r2 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 2u64 * lda]), rhs, r2)
+                        r3 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 3u64 * lda]), rhs, r3)
+                        r4 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 4u64 * lda]), rhs, r4)
+                        r5 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 5u64 * lda]), rhs, r5)
+                        r6 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 6u64 * lda]), rhs, r6)
+                        r7 = std.simd.f32x8.fma(std.simd.f32x8.splat(alpha * a[base + 7u64 * lda]), rhs, r7)
                     }
+                    std.simd.f32x8.store_slice(r0, mut c, dst + j)
+                    std.simd.f32x8.store_slice(r1, mut c, dst + ldc + j)
+                    std.simd.f32x8.store_slice(r2, mut c, dst + 2u64 * ldc + j)
+                    std.simd.f32x8.store_slice(r3, mut c, dst + 3u64 * ldc + j)
+                    std.simd.f32x8.store_slice(r4, mut c, dst + 4u64 * ldc + j)
+                    std.simd.f32x8.store_slice(r5, mut c, dst + 5u64 * ldc + j)
+                    std.simd.f32x8.store_slice(r6, mut c, dst + 6u64 * ldc + j)
+                    std.simd.f32x8.store_slice(r7, mut c, dst + 7u64 * ldc + j)
                     j += 8u64
                 }
-                while j < n {
-                    let bv = b[p * ldb + j]
-                    let r = 0u64
-                    while r < 8u64 {
-                        let dst = (row + r) * ldc + j
-                        c[dst] = c[dst] + alpha * a[(row + r) * lda + p] * bv
-                        r += 1u64
+                for i in row..(row + 8u64) {
+                    for col in j..n {
+                        let idx = i * ldc + col
+                        let sum = c[idx]
+                        for p in p0..end {
+                            sum += (alpha * a[i * lda + p]) * b[p * ldb + col]
+                        }
+                        c[idx] = sum
                     }
-                    j += 1u64
                 }
-                p += 1u64
+                row += 8u64
             }
-            row += 8u64
+            p0 += bk
         }
         return ()
     }

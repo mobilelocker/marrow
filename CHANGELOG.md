@@ -4,6 +4,8 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+- Keep Heron CPU activations in the ONNX `Context` across `Relu`, `Add`, `Mul`, `MatMul`, `Reshape`, `GridSample`, `Concat`, `Split` and `LayerNormalization`. NCHW channel broadcasts use the backend channel kernel.
+- Use the cache-blocked `f32x8` GEMM inside `marrow_cpu_mt` column slices, and copy stride-1 im2col rows with `f32x8`.
 - Parallelize large CPU `Add`, `Mul`, `Div`, activations, BatchNorm, Resize, im2col and host copies across `marrow_cpu_mt` threads when the tensor has at least 65536 elements. Wide NN GEMM uses one `f32x8` column slice per thread.
 - Make `marrow_run --threads N` set `BLOOD_THREADS` before the CPU pool starts. `marrow_cpu_mt` splits depthwise planes across threads, and small-M GEMM now runs the `f32x8` kernel on one column slice per thread.
 - Run `run_onnx_f32` with one CPU `Context`. Upload each initializer once, keep context op results in that context, release activations after their last use, and copy back to `OnnxTensor` only when a host op or a graph output needs the values.

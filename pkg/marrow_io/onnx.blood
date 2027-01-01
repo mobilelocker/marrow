@@ -646,7 +646,12 @@ fn onnx_cpu_publish(
 fn onnx_cpu_keeps_context(op: str) -> bool {
     op == "Conv" || op == "ConvTranspose" || op == "Softmax" || op == "Sqrt" || op == "Tanh" || op == "Erf" ||
         op == "Slice" || op == "ReduceMean" || op == "GlobalAveragePool" || op == "Transpose" ||
-        op == "LayerNormalization" || op == "RMSNormalization"
+        op == "LayerNormalization" || op == "RMSNormalization" ||
+        op == "Relu" || op == "Sigmoid" || op == "Log" || op == "Sign" ||
+        op == "Add" || op == "Sub" || op == "Mul" || op == "Div" ||
+        op == "MatMul" || op == "Gemm" || op == "Reshape" || op == "Flatten" ||
+        op == "Squeeze" || op == "Unsqueeze" || op == "Identity" ||
+        op == "GridSample" || op == "Concat" || op == "Split" || op == "Clip"
 }
 
 fn onnx_binary_f32(op: str, x: f32, y: f32) -> f32 {
@@ -1650,6 +1655,12 @@ fn onnx_eval_node_cpu(
     let op = node.op_type.clone()
     let out_name = if !node.outputs.is_empty() { node.outputs[0u64].clone() } else { "" }
     if !onnx_cpu_keeps_context(op.clone()) {
+        onnx_cpu_sync_inputs(ctx, mut env, ctx_env, resident, node)?
+    }
+    if onnx_cpu_keeps_context(op.clone()) && onnx_cpu_eval_resident(prog, inputs, mut env, node, out_name.clone(), mut ctx, mut ctx_env, mut resident, keep_host)? {
+        return ()
+    }
+    if onnx_cpu_keeps_context(op.clone()) {
         onnx_cpu_sync_inputs(ctx, mut env, ctx_env, resident, node)?
     }
     if op == "Gemm" || op == "MatMul" {
