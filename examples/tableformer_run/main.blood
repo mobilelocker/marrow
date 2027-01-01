@@ -73,7 +73,7 @@ fn split_ws(line: str) -> Vec<str> {
     out
 }
 
-fn run_page(weights: [u8], args: [str]) -> u8 needs { marrow_core.Backend, std.sys.Stdio, std.sys.Fs } {
+fn run_page(weights: [u8], args: [str], repeats: u64) -> u8 needs { marrow_core.Backend, std.sys.Stdio, std.sys.Fs } {
     if args.len() < 10u64 {
         std.sys.Stdio.write_err_bytes("usage: tableformer_run WEIGHTS PAGE.rgb W H DPI L T R B TOKENS.txt\n") catch { _ => {} }
         return 2u8
@@ -111,7 +111,33 @@ fn run_page(weights: [u8], args: [str]) -> u8 needs { marrow_core.Backend, std.s
         }
     }
     let ctx = marrow_core.Context.new(1u64, 8192u64, 8192u64, 1024u64)
+    let t_load = std.perf.now_ns()
     let tf = marrow_vision.TableFormer.load_bytes(mut ctx, weights, marrow_core.Device.Cpu) catch { _ => return 6u8 }
+    let load_ns = std.perf.now_ns() - t_load
+    if repeats > 0u64 {
+        let warm = tf.predict_page(mut ctx, rgb.view_of(), w, h, dpi, tables.view_of(), tokens.view_of(), true) catch { _ => return 7u8 }
+        if warm.len() == 0u64 { return 9u8 }
+        let samples = Vec.with_capacity<u64>(repeats)
+        for _i in 0u64..repeats {
+            let t0 = std.perf.now_ns()
+            let got = tf.predict_page(mut ctx, rgb.view_of(), w, h, dpi, tables.view_of(), tokens.view_of(), true) catch { _ => return 7u8 }
+            if got.len() == 0u64 { return 9u8 }
+            samples.push(std.perf.now_ns() - t0)
+        }
+        let ordered = samples
+        for i in 1u64..ordered.len() {
+            let key = ordered[i]
+            let j = i
+            while j > 0u64 && ordered[j - 1u64] > key {
+                ordered[j] = ordered[j - 1u64]
+                j = j - 1u64
+            }
+            ordered[j] = key
+        }
+        let mid = ordered[ordered.len() / 2u64]
+        std.sys.Stdio.write_out("load_ms ${load_ns / 1000000u64} median_ms ${mid / 1000000u64} repeats ${repeats}\n") catch { _ => {} }
+        return 0u8
+    }
     let results = tf.predict_page(mut ctx, rgb.view_of(), w, h, dpi, tables.view_of(), tokens.view_of(), true) catch {
         err => {
             std.sys.Stdio.write_err_bytes("page failed: ${std.text.show(err)}\n") catch { _ => {} }
@@ -134,42 +160,65 @@ fn run_page(weights: [u8], args: [str]) -> u8 needs { marrow_core.Backend, std.s
     0u8
 }
 
+fn dispatch(args: [str], repeats: u64) -> u8 needs { marrow_core.Backend, std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.write_err_bytes("usage: tableformer_run [--threads N] [--bench REPEATS] WEIGHTS TENSOR.f32 | WEIGHTS PAGE.rgb W H DPI L T R B TOKENS\n") catch { _ => {} }
+        return 2u8
+    }
+    let weights = std.sys.Fs.read(args[0u64].clone()) catch { _ => return 3u8 }
+    if std.text.ends_with(args[1u64].clone(), ".rgb") {
+        return run_page(weights.view_of(), args, repeats)
+    }
+    let raw = std.sys.Fs.read(args[1u64].clone()) catch { _ => return 4u8 }
+    let nchw = read_f32_le(raw.view_of())
+    if nchw.len() != 3u64 * 448u64 * 448u64 {
+        std.sys.Stdio.write_err_bytes("tensor must be 3x448x448 f32\n") catch { _ => {} }
+        return 5u8
+    }
+    let ctx = marrow_core.Context.new(1u64, 8192u64, 8192u64, 1024u64)
+    let tf = marrow_vision.TableFormer.load_bytes(mut ctx, weights.view_of(), marrow_core.Device.Cpu) catch { _ => return 6u8 }
+    let pred = tf.predict_table_image(mut ctx, nchw.view_of()) catch {
+        err => {
+            std.sys.Stdio.write_err_bytes("predict failed: ${std.text.show(err)}\n") catch { _ => {} }
+            return 7u8
+        }
+    }
+    let line = ""
+    for i in 0u64..pred.rs_seq.len() {
+        if i > 0u64 { line = "${line} " }
+        line = "${line}${pred.rs_seq[i]}"
+    }
+    std.sys.Stdio.write_out("${line}\n") catch { _ => {} }
+    let nb = pred.boxes_xyxy.len() / 4u64
+    for i in 0u64..nb {
+        let o = i * 4u64
+        std.sys.Stdio.write_out("${pred.boxes_xyxy[o]} ${pred.boxes_xyxy[o+1u64]} ${pred.boxes_xyxy[o+2u64]} ${pred.boxes_xyxy[o+3u64]} ${pred.classes[i]}\n") catch { _ => {} }
+    }
+    0u8
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    provide { marrow_core.Backend.CpuSimd } {
-        let args = std.os.args()
-        if args.len() < 2u64 {
-            std.sys.Stdio.write_err_bytes("usage: tableformer_run WEIGHTS TENSOR.f32 | WEIGHTS PAGE.rgb W H DPI L T R B TOKENS\n") catch { _ => {} }
-            return 2u8
-        }
-        let weights = std.sys.Fs.read(args[0u64].clone()) catch { _ => return 3u8 }
-        if std.text.ends_with(args[1u64].clone(), ".rgb") {
-            return run_page(weights.view_of(), args.view_of())
-        }
-        let raw = std.sys.Fs.read(args[1u64].clone()) catch { _ => return 4u8 }
-        let nchw = read_f32_le(raw.view_of())
-        if nchw.len() != 3u64 * 448u64 * 448u64 {
-            std.sys.Stdio.write_err_bytes("tensor must be 3x448x448 f32\n") catch { _ => {} }
-            return 5u8
-        }
-        let ctx = marrow_core.Context.new(1u64, 8192u64, 8192u64, 1024u64)
-        let tf = marrow_vision.TableFormer.load_bytes(mut ctx, weights.view_of(), marrow_core.Device.Cpu) catch { _ => return 6u8 }
-        let pred = tf.predict_table_image(mut ctx, nchw.view_of()) catch {
-            err => {
-                std.sys.Stdio.write_err_bytes("predict failed: ${std.text.show(err)}\n") catch { _ => {} }
-                return 7u8
+    let raw = std.os.args()
+    let threads = 1u64
+    let repeats = 0u64
+    let args = Vec.with_capacity<str>(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] == "--threads" && i + 1u64 < raw.len() {
+            threads = parse_u64(raw[i + 1u64].clone())
+            i = i + 2u64
+        } else {
+            if raw[i] == "--bench" && i + 1u64 < raw.len() {
+                repeats = parse_u64(raw[i + 1u64].clone())
+                i = i + 2u64
+            } else {
+                args.push(raw[i].clone())
+                i = i + 1u64
             }
         }
-        let line = ""
-        for i in 0u64..pred.rs_seq.len() {
-            if i > 0u64 { line = "${line} " }
-            line = "${line}${pred.rs_seq[i]}"
-        }
-        std.sys.Stdio.write_out("${line}\n") catch { _ => {} }
-        let nb = pred.boxes_xyxy.len() / 4u64
-        for i in 0u64..nb {
-            let o = i * 4u64
-            std.sys.Stdio.write_out("${pred.boxes_xyxy[o]} ${pred.boxes_xyxy[o+1u64]} ${pred.boxes_xyxy[o+2u64]} ${pred.boxes_xyxy[o+3u64]} ${pred.classes[i]}\n") catch { _ => {} }
-        }
-        0u8
     }
+    if threads <= 1u64 {
+        return provide { marrow_core.Backend.CpuSimd } { dispatch(args.view_of(), repeats) }
+    }
+    provide { std.tasks.PoolTasks, marrow_cpu_mt.CpuMt } { dispatch(args.view_of(), repeats) }
 }

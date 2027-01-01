@@ -463,25 +463,40 @@ fn filter_fwd(mut ctx: marrow_core.Context, x: marrow_core.Tensor, f: Filter) ->
     basic_fwd(mut ctx, h, f.b1)?
 }
 
-fn mha(mut ctx: marrow_core.Context, q_in: marrow_core.Tensor, k_in: marrow_core.Tensor, v_in: marrow_core.Tensor, in_w: marrow_core.Tensor, in_b: marrow_core.Tensor, out_w: marrow_core.Tensor, out_b: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let qm = ctx.resolve_meta(q_in)?
-    let km = ctx.resolve_meta(k_in)?
-    let sq = qm.shape[0u64]
-    let sk = km.shape[0u64]
-    let batch = qm.shape[1u64]
-    let dim = 512u64
-    let heads = 8u64
-    let hd = 64u64
-    let qkv_q = ctx.linear(q_in, ctx.slice_dim(in_w, 0i64, 0i64, 512i64, 1i64)?, .Some(ctx.slice_dim(in_b, 0i64, 0i64, 512i64, 1i64)?))?
-    let qkv_k = ctx.linear(k_in, ctx.slice_dim(in_w, 0i64, 512i64, 1024i64, 1i64)?, .Some(ctx.slice_dim(in_b, 0i64, 512i64, 1024i64, 1i64)?))?
-    let qkv_v = ctx.linear(v_in, ctx.slice_dim(in_w, 0i64, 1024i64, 1536i64, 1i64)?, .Some(ctx.slice_dim(in_b, 0i64, 1024i64, 1536i64, 1i64)?))?
-    let q = ctx.permute(ctx.view(ctx.contiguous(qkv_q)?, [sq, batch, heads, hd])?, [1i64, 2i64, 0i64, 3i64])?
-    let k = ctx.permute(ctx.view(ctx.contiguous(qkv_k)?, [sk, batch, heads, hd])?, [1i64, 2i64, 0i64, 3i64])?
-    let v = ctx.permute(ctx.view(ctx.contiguous(qkv_v)?, [sk, batch, heads, hd])?, [1i64, 2i64, 0i64, 3i64])?
-    let scale = 1.0f32 / std.f32.sqrt(hd.to_f32())
+fn project_heads(mut ctx: marrow_core.Context, x: marrow_core.Tensor, in_w: marrow_core.Tensor, in_b: marrow_core.Tensor, start: i64) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let xm = ctx.resolve_meta(x)?
+    let seq = xm.shape[0u64]
+    let batch = xm.shape[1u64]
+    let proj = ctx.linear(x, ctx.slice_dim(in_w, 0i64, start, start + 512i64, 1i64)?, .Some(ctx.slice_dim(in_b, 0i64, start, start + 512i64, 1i64)?))?
+    ctx.permute(ctx.view(ctx.contiguous(proj)?, [seq, batch, 8u64, 64u64])?, [1i64, 2i64, 0i64, 3i64])?
+}
+
+fn attend_heads(mut ctx: marrow_core.Context, q: marrow_core.Tensor, k: marrow_core.Tensor, v: marrow_core.Tensor, out_w: marrow_core.Tensor, out_b: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let qm = ctx.resolve_meta(q)?
+    let seq = qm.shape[2u64]
+    let batch = qm.shape[0u64]
+    let scale = 1.0f32 / std.f32.sqrt(64.0f32)
     let attn = ctx.sdpa(q, k, v, false, scale)?
-    let merged = ctx.view(ctx.contiguous(ctx.permute(attn, [2i64, 0i64, 1i64, 3i64])?)?, [sq, batch, dim])?
+    let merged = ctx.view(ctx.contiguous(ctx.permute(attn, [2i64, 0i64, 1i64, 3i64])?)?, [seq, batch, 512u64])?
     ctx.linear(merged, out_w, .Some(out_b))?
+}
+
+fn mha(mut ctx: marrow_core.Context, q_in: marrow_core.Tensor, k_in: marrow_core.Tensor, v_in: marrow_core.Tensor, in_w: marrow_core.Tensor, in_b: marrow_core.Tensor, out_w: marrow_core.Tensor, out_b: marrow_core.Tensor) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let q = project_heads(mut ctx, q_in, in_w, in_b, 0i64)?
+    let k = project_heads(mut ctx, k_in, in_w, in_b, 512i64)?
+    let v = project_heads(mut ctx, v_in, in_w, in_b, 1024i64)?
+    attend_heads(mut ctx, q, k, v, out_w, out_b)?
+}
+
+fn append_heads(mut ctx: marrow_core.Context, cache: marrow_core.Tensor, step: marrow_core.Tensor, primed: bool) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if !primed {
+        ctx.pin(step)?
+        return step
+    }
+    let joined = ctx.contiguous(ctx.cat([cache, step], 2i64)?)?
+    ctx.pin(joined)?
+    ctx.unpin_and_release(cache)?
+    joined
 }
 
 fn enc_layer(mut ctx: marrow_core.Context, x: marrow_core.Tensor, layer: EncLayer) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
@@ -500,6 +515,32 @@ fn dec_layer(mut ctx: marrow_core.Context, tgt: marrow_core.Tensor, memory: marr
     let h2 = ctx.layer_norm(ctx.add(h1, cross)?, .Some(layer.n2_w), .Some(layer.n2_b), 1.0e-5f32)?
     let ff = ctx.linear(ctx.relu(ctx.linear(h2, layer.lin1_w, .Some(layer.lin1_b))?)?, layer.lin2_w, .Some(layer.lin2_b))?
     ctx.layer_norm(ctx.add(h2, ff)?, .Some(layer.n3_w), .Some(layer.n3_b), 1.0e-5f32)?
+}
+
+/// One decoder step. `token` is the newest layer input. Self-attention keys and values grow by one position.
+fn dec_layer_step(
+    mut ctx: marrow_core.Context,
+    token: marrow_core.Tensor,
+    self_k: marrow_core.Tensor,
+    self_v: marrow_core.Tensor,
+    mem_k: marrow_core.Tensor,
+    mem_v: marrow_core.Tensor,
+    primed: bool,
+    layer: DecLayer,
+) -> (marrow_core.Tensor, marrow_core.Tensor, marrow_core.Tensor) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let q = project_heads(mut ctx, token, layer.self_in_w, layer.self_in_b, 0i64)?
+    let k_new = project_heads(mut ctx, token, layer.self_in_w, layer.self_in_b, 512i64)?
+    let v_new = project_heads(mut ctx, token, layer.self_in_w, layer.self_in_b, 1024i64)?
+    let k = append_heads(mut ctx, self_k, k_new, primed)?
+    let v = append_heads(mut ctx, self_v, v_new, primed)?
+    let self_attn = attend_heads(mut ctx, q, k, v, layer.self_out_w, layer.self_out_b)?
+    let h1 = ctx.layer_norm(ctx.add(token, self_attn)?, .Some(layer.n1_w), .Some(layer.n1_b), 1.0e-5f32)?
+    let cq = project_heads(mut ctx, h1, layer.mem_in_w, layer.mem_in_b, 0i64)?
+    let cross = attend_heads(mut ctx, cq, mem_k, mem_v, layer.mem_out_w, layer.mem_out_b)?
+    let h2 = ctx.layer_norm(ctx.add(h1, cross)?, .Some(layer.n2_w), .Some(layer.n2_b), 1.0e-5f32)?
+    let ff = ctx.linear(ctx.relu(ctx.linear(h2, layer.lin1_w, .Some(layer.lin1_b))?)?, layer.lin2_w, .Some(layer.lin2_b))?
+    let out = ctx.layer_norm(ctx.add(h2, ff)?, .Some(layer.n3_w), .Some(layer.n3_b), 1.0e-5f32)?
+    (out, k, v)
 }
 
 fn tag_name(id: i64) -> str {
@@ -671,7 +712,21 @@ pub fn TableFormerModel.predict(model: TableFormerModel, mut ctx: marrow_core.Co
     let tags = Vec.with_capacity<i64>(max_steps + 2u64)
     tags.push(2i64)
     let output_tags = Vec.with_capacity<i64>(max_steps)
-    let cache = Vec.with_capacity<marrow_core.Tensor>(6u64)
+    let self_k = Vec.with_capacity<marrow_core.Tensor>(6u64)
+    let self_v = Vec.with_capacity<marrow_core.Tensor>(6u64)
+    let mem_k = Vec.with_capacity<marrow_core.Tensor>(6u64)
+    let mem_v = Vec.with_capacity<marrow_core.Tensor>(6u64)
+    for li in 0u64..model.dec.len() {
+        let layer = model.dec[li]
+        let mk = project_heads(mut ctx, memory, layer.mem_in_w, layer.mem_in_b, 512i64)?
+        let mv = project_heads(mut ctx, memory, layer.mem_in_w, layer.mem_in_b, 1024i64)?
+        ctx.pin(mk)?
+        ctx.pin(mv)?
+        mem_k.push(mk)
+        mem_v.push(mv)
+        self_k.push(mk)
+        self_v.push(mv)
+    }
     let has_cache = false
     let tag_h = Vec.with_capacity<marrow_core.Tensor>(64u64)
     let merge_start = Vec.with_capacity<i64>(16u64)
@@ -685,29 +740,22 @@ pub fn TableFormerModel.predict(model: TableFormerModel, mut ctx: marrow_core.Co
 
     while output_tags.len() < max_steps {
         let mark = ctx.begin_scope()
-        let idx = ctx.from_i64_slice(tags.view_of(), [tags.len(), 1u64], false)?
+        let one = Vec.with_capacity<i64>(1u64)
+        one.push(tags[tags.len() - 1u64])
+        let idx = ctx.from_i64_slice(one.view_of(), [1u64, 1u64], false)?
         let idx_dev = maybe_dev(mut ctx, idx, model.device)?
         let emb = ctx.embedding(model.embed, idx_dev)?
-        let pe_slice = ctx.slice_dim(model.pe, 0i64, 0i64, tags.len().to_i64(), 1i64)?
-        let decoded_in = ctx.add(emb, pe_slice)?
-        let layer_in = decoded_in
+        let pos = tags.len().to_i64() - 1i64
+        let pe_slice = ctx.slice_dim(model.pe, 0i64, pos, pos + 1i64, 1i64)?
+        let layer_in = ctx.add(emb, pe_slice)?
         for li in 0u64..model.dec.len() {
-            let step_out = dec_layer(mut ctx, layer_in, memory, model.dec[li])?
-            if has_cache {
-                let hist = ctx.cat([cache[li], step_out], 0i64)?
-                ctx.pin(hist)?
-                ctx.unpin_and_release(cache[li])?
-                cache[li] = hist
-                layer_in = hist
-            } else {
-                ctx.pin(step_out)?
-                cache.push(step_out)
-                layer_in = step_out
-            }
+            let (step_out, k, v) = dec_layer_step(mut ctx, layer_in, self_k[li], self_v[li], mem_k[li], mem_v[li], has_cache, model.dec[li])?
+            self_k[li] = k
+            self_v[li] = v
+            layer_in = step_out
         }
         has_cache = true
-        let seq = ctx.resolve_meta(layer_in)?.shape[0u64]
-        let last = ctx.contiguous(ctx.squeeze(ctx.slice_dim(layer_in, 0i64, seq.to_i64() - 1i64, seq.to_i64(), 1i64)?, 0i64)?)?
+        let last = ctx.contiguous(ctx.squeeze(layer_in, 0i64)?)?
         let logits = ctx.linear(last, model.fc_w, .Some(model.fc_b))?
         let lv = ctx.to_f32_vec(logits)?
         let new_tag = argmax13(lv.view_of())
@@ -724,7 +772,7 @@ pub fn TableFormerModel.predict(model: TableFormerModel, mut ctx: marrow_core.Co
             break
         }
         output_tags.push(new_tag)
-        let last_h = ctx.contiguous(ctx.squeeze(ctx.slice_dim(layer_in, 0i64, ctx.resolve_meta(layer_in)?.shape[0u64].to_i64() - 1i64, ctx.resolve_meta(layer_in)?.shape[0u64].to_i64(), 1i64)?, 0i64)?)?
+        let last_h = ctx.contiguous(ctx.squeeze(layer_in, 0i64)?)?
         if !skip_next {
             if new_tag == 5i64 || new_tag == 4i64 || new_tag == 10i64 || new_tag == 11i64 || new_tag == 12i64 || new_tag == 9i64 || new_tag == 7i64 {
                 ctx.pin(last_h)?
@@ -754,13 +802,25 @@ pub fn TableFormerModel.predict(model: TableFormerModel, mut ctx: marrow_core.Co
         ctx.end_scope(mark)
     }
 
+    for li in 0u64..self_k.len() {
+        if has_cache {
+            ctx.unpin_and_release(self_k[li])?
+            ctx.unpin_and_release(self_v[li])?
+        }
+        ctx.unpin_and_release(mem_k[li])?
+        ctx.unpin_and_release(mem_v[li])?
+    }
+    ctx.unpin_and_release(memory)?
+
     let raw_boxes = Vec.with_capacity<TfBox>(tag_h.len())
     let raw_cls = Vec.with_capacity<i64>(tag_h.len())
     for i in 0u64..tag_h.len() {
         let (bx, cl) = bbox_one(mut ctx, model, enc_flat, tag_h[i])?
         raw_boxes.push(bx)
         raw_cls.push(cl)
+        ctx.unpin_and_release(tag_h[i])?
     }
+    ctx.unpin_and_release(enc_flat)?
 
     let boxes_xyxy = Vec.with_capacity<f32>(raw_boxes.len() * 4u64)
     let classes = Vec.with_capacity<i64>(raw_boxes.len())

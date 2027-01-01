@@ -26,8 +26,8 @@ Load path: safetensors into `marrow_vision`. The decode loop is autoregressive a
 
 1. Render the page as packed RGB with a known DPI.
 2. Scale boxes into that image pixel grid.
-3. Load weights once with `TableFormer.load_bytes`.
-4. Call `TableFormer.predict_page` with the page, DPI, table boxes, and text cells.
+3. Load weights once with `TableFormer.load_bytes` and keep that `TableFormer` for the process.
+4. Call `TableFormer.predict_page` with the page, DPI, table boxes, and text cells. The tag decoder caches self-attention keys and values, and it caches encoder-memory keys and values for the table. Per-call tensors are released before the next call.
 5. Read `TableResult.cells`. Each cell has text, box, row and column offsets, spans, and header flags.
 
 `predict_page` scales the page to 144 DPI, resizes page height to 1024 when needed, crops each table, runs TableFormer, matches text cells, and scales boxes back to the input image.
@@ -39,7 +39,10 @@ CLI for a smoke check:
 ```sh
 blood build marrow_tableformer_run.main --release --frozen -o /tmp/tableformer_run
 /tmp/tableformer_run WEIGHTS.safetensors PAGE.rgb WIDTH HEIGHT DPI L T R B TOKENS.txt
+BLOOD_THREADS=4 /tmp/tableformer_run --threads 4 --bench 5 WEIGHTS.safetensors PAGE.rgb WIDTH HEIGHT DPI L T R B TOKENS.txt
 ```
+
+`--bench` loads the weights once, warms one call, and prints the median page time of the remaining calls. Set `BLOOD_THREADS` before the process starts. `--threads 1` uses `CpuSimd`. `--threads` above 1 uses `marrow_cpu_mt`.
 
 `TOKENS.txt` has one cell per line: `id text l t r b`.
 
