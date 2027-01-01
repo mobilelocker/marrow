@@ -1,6 +1,16 @@
 /// CPU checks for ONNX GPU router selection. These do not need a CUDA device.
 namespace marrow_io
 
+test "onnx shape math stays classified as host-only" {
+    assert(onnx_shape_only_op("Constant"))
+    assert(onnx_shape_only_op("Shape"))
+    assert(onnx_shape_only_op("ConstantOfShape"))
+    assert(onnx_shape_only_op("Range"))
+    assert(!onnx_shape_only_op("Conv"))
+    assert(!onnx_shape_only_op("Resize"))
+    assert(!onnx_shape_only_op("HardSigmoid"))
+}
+
 test "onnx GPU router keeps matching PP-OCR ops on device" {
     assert(onnx_gpu_resize_kind("nearest", "asymmetric", "floor") == 0i64)
     assert(onnx_gpu_resize_kind("linear", "half_pixel", "floor") == 1i64)

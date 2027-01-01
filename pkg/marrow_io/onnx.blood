@@ -1677,7 +1677,17 @@ pub fn run_onnx_device(
         onnx_check_arity(node)?
         let op = node.op_type.clone()
         let out_name = if !node.outputs.is_empty() { node.outputs[0u64].clone() } else { "" }
-        if op == "Relu" || op == "Sigmoid" || op == "Silu" || op == "Gelu" || op == "Tanh" || op == "Erf" || op == "Sqrt" {
+        if op == "Constant" || op == "ConstantOfShape" || op == "Range" {
+            for ii in 0u64..node.inputs.len() {
+                let key = node.inputs[ii].clone()
+                if key.is_empty() { continue }
+                if onnx_lookup(env, prog, inputs, key.clone()).is_none() {
+                    onnx_sync_to_cpu(mut ctx, mut env, dev_env, on_dev, key)?
+                }
+            }
+            onnx_eval_node_cpu(prog, inputs, mut env, node)?
+            on_dev.insert(out_name, false)
+        } else if op == "Relu" || op == "Sigmoid" || op == "Silu" || op == "Gelu" || op == "Tanh" || op == "Erf" || op == "Sqrt" {
             let ta = onnx_ensure_dev(mut ctx, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), target)?
             let ty = if op == "Relu" { ctx.relu(ta)? }
                 else if op == "Sigmoid" { ctx.sigmoid(ta)? }
@@ -2120,7 +2130,11 @@ pub fn run_onnx_device(
             }
         } else {
             for ii in 0u64..node.inputs.len() {
-                onnx_sync_to_cpu(mut ctx, mut env, dev_env, on_dev, node.inputs[ii].clone())?
+                let key = node.inputs[ii].clone()
+                if key.is_empty() { continue }
+                if onnx_lookup(env, prog, inputs, key.clone()).is_none() {
+                    onnx_sync_to_cpu(mut ctx, mut env, dev_env, on_dev, key)?
+                }
             }
             onnx_eval_node_cpu(prog, inputs, mut env, node)?
             for oi in 0u64..node.outputs.len() {
