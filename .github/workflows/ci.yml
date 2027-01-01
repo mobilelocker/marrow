@@ -15,6 +15,7 @@ jobs:
     env:
       BLOOD_VERSION: "0.0.30"
       CUDA_VISIBLE_DEVICES: ""
+      MARROW_CPU_ONLY: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -35,26 +36,28 @@ jobs:
           chmod +x "$BLOOD_BIN"
           echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
 
-      - name: Fetch packages
+      - name: Fetch locked packages
         shell: bash
         run: |
           set -euo pipefail
           blood --version
           blood pkg fetch
 
-      - name: Check
+      - name: Check workspace
         shell: bash
         run: |
           set -euo pipefail
           blood check --frozen --all-errors
 
-      - name: Test
+      - name: Test workspace on CPU
         shell: bash
         run: |
           set -euo pipefail
+          # Workspace tests are CPU-only. CUDA and Metal packages stay outside
+          # workspace.blood, so GPU suites are skipped on this runner.
           blood test --frozen
 
-      - name: Regression guard
+      - name: Run static regression guard
         shell: bash
         run: |
           set -euo pipefail
