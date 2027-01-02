@@ -31,7 +31,10 @@ Heron scores must stay within max abs `1e-3`. Boxes and labels must match for ev
 | baseline | 3997.096 | 2158.886 |  | 25.461 | 15.653 |  | kept |
 | fold Conv BatchNormalization and constant affine Mul/Add | 3203.199 | 1346.193 |  | 19.493 | 10.203 |  | kept |
 | SIMD and threaded scalar and channel broadcast | 2204.012 | 768.879 | 6119.132 | 16.184 | 5.403 | 14.836 | kept |
+| direct 3x3 for large maps with at most 64 output channels | 1859.062 | 784.497 | 6071.996 | 12.157 | 5.630 | 14.598 | kept |
 
 Baseline parity passed on all cases. Detection max abs stayed under `4e-4`. Recognition logits stayed under `6e-6`, and decoded text matched ONNX Runtime.
 
-At 4 threads the remaining detection time is Mul `1509.514 ms` and Conv `1363.443 ms`. Recognition batch 8 is Mul `1238.758 ms` and Conv `570.134 ms`.
+The direct 3x3 path runs only when the output map has at least `16384` pixels, at most `128` input channels, and at most `64` output channels. That covers the detection `24x96x3x3` maps and leaves recognition and Heron on the existing im2col path. A same-session check put detection about `19%` faster. Recognition and Heron stayed within measurement noise. Parity passed on every case.
+
+At 4 threads the remaining detection time is Conv `883.387 ms`, Add `256.877 ms`, and Clip `115.727 ms`. Recognition batch 8 is Conv `482.536 ms` and HardSwish `132.533 ms`. Heron is Conv `3751.740 ms` and MatMul `586.183 ms`.
