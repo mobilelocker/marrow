@@ -800,7 +800,8 @@ fn onnx_sess_run_graph(
             let b_opt: Option<marrow_core.Tensor> = if node.inputs.len() >= 3u64 && !node.inputs[2u64].is_empty() {
                 .Some(onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[2u64].clone(), allow_pin_const)?)
             } else { .None }
-            let ty = sess.ctx.conv2d(tx, tw, b_opt, h.stride, w.stride, h.before, w.before, h.dilation, w.dilation, groups)?
+            let y_conv = sess.ctx.conv2d(tx, tw, b_opt, h.stride, w.stride, h.before, w.before, h.dilation, w.dilation, groups)?
+            let ty = onnx_apply_fused_conv_act(mut sess.ctx, node, y_conv)?
             dev_env.insert(out_name.clone(), ty)
             on_dev.insert(out_name, true)
         } else if op == "Softmax" {

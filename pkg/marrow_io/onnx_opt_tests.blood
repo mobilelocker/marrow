@@ -68,3 +68,27 @@ test "onnx optimizer drops Identity and keeps the producer value" {
         } catch { _ => assert(false) }
     }
 }
+
+test "onnx optimizer fuses HardSwish into the preceding Conv" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let inits = Map.new<str, OnnxTensor>()
+            inits.insert("w", onnx_test_operand("w", [1u64, 1u64, 1u64, 1u64], [1.0f32]))
+            let nodes = Vec.new<OnnxNode>()
+            nodes.push(onnx_opt_node("Conv", ["x", "w"], "c"))
+            nodes.push(onnx_opt_node("HardSwish", ["c"], "y"))
+            let prog = OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["y"],
+                initializers: inits, i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
+            }
+            let x = onnx_test_operand("x", [1u64, 1u64, 1u64, 3u64], [-4.0f32, 0.0f32, 4.0f32])
+            let raw = run_onnx_f32(prog, [clone_onnx_tensor(x)])?
+            let folded = onnx_optimize_program(move prog)
+            let only_conv = folded.nodes.len() == 1u64 && folded.nodes[0u64].op_type == "Conv"
+            assert(only_conv)
+            let opt = run_onnx_f32(folded, [x])?
+            assert(onnx_opt_close(raw[0].data.view_of(), opt[0].data.view_of()))
+            assert(opt[0].data[0] == 0.0f32 && opt[0].data[2] == 4.0f32)
+        } catch { _ => assert(false) }
+    }
+}
