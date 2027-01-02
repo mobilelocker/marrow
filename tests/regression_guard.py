@@ -632,18 +632,9 @@ def check_ort_outputs(binary: Path, baseline_binary: Path | None) -> list[str]:
     work = Path("/tmp/marrow-regression")
     work.mkdir(parents=True, exist_ok=True)
     paths = {
-        "det": Path("/workspace/bloodling_ocr/models/ch_PP-OCRv4_det_infer.onnx"),
-        "heron": Path("/workspace/bloodling_layout/models/heron.onnx"),
+        "det": bench.ensure_file(cache, bench.MODELS["det"]),
+        "heron": bench.ensure_file(cache, bench.MODELS["heron"]),
     }
-    if not paths["det"].is_file():
-        paths["det"] = cache / "ch_PP-OCRv4_det_infer.onnx"
-    if not paths["heron"].is_file():
-        paths["heron"] = cache / "heron_model.onnx"
-    for name, path in paths.items():
-        if not path.is_file():
-            errors.append(f"missing {name} model at {path}")
-    if errors:
-        return errors
 
     def run_binary(exe: Path, model: Path, inputs: list[Path], out_dir: Path) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
