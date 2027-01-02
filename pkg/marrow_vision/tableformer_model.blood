@@ -597,8 +597,8 @@ fn bbox_one(mut ctx: marrow_core.Context, model: TableFormerModel, enc_flat: mar
     let h = ctx.mul(ctx.mul(gate, weighted)?, h0)?
     let boxv = ctx.sigmoid(ctx.linear(ctx.relu(ctx.linear(ctx.relu(ctx.linear(h, model.bb0_w, .Some(model.bb0_b))?)?, model.bb1_w, .Some(model.bb1_b))?)?, model.bb2_w, .Some(model.bb2_b))?)?
     let cls = ctx.linear(h, model.cls_w, .Some(model.cls_b))?
-    let bv = ctx.to_f32_vec(boxv)?
-    let cv = ctx.to_f32_vec(cls)?
+    let bv = ctx.to_f32_vec_host(boxv)?
+    let cv = ctx.to_f32_vec_host(cls)?
     let best = 0i64
     let best_v = cv[0u64]
     for i in 1u64..cv.len() {
@@ -628,7 +628,7 @@ pub fn TableFormerModel.debug_heads(model: TableFormerModel, mut ctx: marrow_cor
     for i in 0u64..model.enc.len() {
         memory = enc_layer(mut ctx, memory, model.enc[i])?
     }
-    let mv = ctx.to_f32_vec(ctx.contiguous(memory)?)?
+    let mv = ctx.to_f32_vec_host(ctx.contiguous(memory)?)?
     let out = Vec.with_capacity<f32>(20u64)
     out.push(mv[0u64])
     out.push(mv[1u64])
@@ -644,7 +644,7 @@ pub fn TableFormerModel.debug_heads(model: TableFormerModel, mut ctx: marrow_cor
         layer_in = dec_layer(mut ctx, layer_in, memory, model.dec[li])?
     }
     let logits = ctx.linear(ctx.squeeze(layer_in, 0i64)?, model.fc_w, .Some(model.fc_b))?
-    let lv = ctx.to_f32_vec(logits)?
+    let lv = ctx.to_f32_vec_host(logits)?
     for i in 0u64..13u64 { out.push(lv[i]) }
     let cache = Vec.with_capacity<marrow_core.Tensor>(6u64)
     let first_in = decoded_in
@@ -658,14 +658,14 @@ pub fn TableFormerModel.debug_heads(model: TableFormerModel, mut ctx: marrow_cor
     let emb2 = ctx.embedding(model.embed, idx2)?
     let pe2 = ctx.slice_dim(model.pe, 0i64, 0i64, 2i64, 1i64)?
     let decoded2 = ctx.add(emb2, pe2)?
-    let d2 = ctx.to_f32_vec(ctx.contiguous(decoded2)?)?
+    let d2 = ctx.to_f32_vec_host(ctx.contiguous(decoded2)?)?
     out.push(ctx.resolve_meta(decoded2)?.shape[0u64].to_f32())
     out.push(d2[0u64])
     out.push(d2[512u64])
     let step_in = decoded2
     out.push(ctx.resolve_meta(step_in)?.shape[0u64].to_f32())
     let last_dbg = ctx.slice_dim(step_in, 0i64, 1i64, 2i64, 1i64)?
-    let lvlast = ctx.to_f32_vec(ctx.contiguous(last_dbg)?)?
+    let lvlast = ctx.to_f32_vec_host(ctx.contiguous(last_dbg)?)?
     out.push(lvlast[0u64])
     for li in 0u64..model.dec.len() {
         let step_out = dec_layer(mut ctx, step_in, memory, model.dec[li])?
@@ -679,7 +679,7 @@ pub fn TableFormerModel.debug_heads(model: TableFormerModel, mut ctx: marrow_cor
     }
     out.push(ctx.resolve_meta(step_in)?.shape[0u64].to_f32())
     let logits2 = ctx.linear(ctx.squeeze(ctx.slice_dim(step_in, 0i64, ctx.resolve_meta(step_in)?.shape[0u64].to_i64() - 1i64, ctx.resolve_meta(step_in)?.shape[0u64].to_i64(), 1i64)?, 0i64)?, model.fc_w, .Some(model.fc_b))?
-    let lv2 = ctx.to_f32_vec(logits2)?
+    let lv2 = ctx.to_f32_vec_host(logits2)?
     for i in 0u64..13u64 { out.push(lv2[i]) }
     out
 }
@@ -757,7 +757,7 @@ pub fn TableFormerModel.predict(model: TableFormerModel, mut ctx: marrow_core.Co
         has_cache = true
         let last = ctx.contiguous(ctx.squeeze(layer_in, 0i64)?)?
         let logits = ctx.linear(last, model.fc_w, .Some(model.fc_b))?
-        let lv = ctx.to_f32_vec(logits)?
+        let lv = ctx.to_f32_vec_host(logits)?
         let new_tag = argmax13(lv.view_of())
         if tags.len() <= 3u64 {
             // Keep the first logits reachable for host-side checks through tag ids.
