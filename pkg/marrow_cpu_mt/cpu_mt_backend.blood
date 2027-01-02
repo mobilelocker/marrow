@@ -1079,6 +1079,164 @@ fn conv3x3_mt(
 }
 
 @overflow(wrap)
+fn conv_stem_s2_rowbuf(
+    input: [f32],
+    weight: [f32],
+    bias: [f32],
+    mut row: [f32],
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    c_out: u64,
+    w_out: u64,
+    pad_h: i64,
+    pad_w: i64,
+    batch: u64,
+    oh: u64,
+) {
+    let gather = Vec.with_capacity<f32>(8u64)
+    for _g in 0u64..8u64 { gather.push(0.0f32) }
+    for oc in 0u64..c_out {
+        let base = oc * w_out
+        let j = 0u64
+        let zero8 = std.simd.f32x8.splat(0.0f32)
+        while j + 8u64 <= w_out {
+            std.simd.f32x8.store_slice(zero8, mut row, base + j)
+            j += 8u64
+        }
+        while j < w_out {
+            row[base + j] = 0.0f32
+            j += 1u64
+        }
+    }
+    let ow = 0u64
+    while ow < w_out {
+        let wide = ow + 8u64 <= w_out
+        for ic in 0u64..c_in {
+            let in_base = ((batch * c_in + ic) * h_in) * w_in
+            for ky in 0u64..3u64 {
+                let ih = oh.to_i64() * 2i64 - pad_h + ky.to_i64()
+                if ih < 0i64 || ih >= h_in.to_i64() { continue }
+                let in_row = in_base + ih.to_u64() * w_in
+                for kx in 0u64..3u64 {
+                    if wide {
+                        let iw0 = ow.to_i64() * 2i64 - pad_w + kx.to_i64()
+                        let iw7 = (ow + 7u64).to_i64() * 2i64 - pad_w + kx.to_i64()
+                        if iw0 >= 0i64 && iw7 < w_in.to_i64() {
+                            for lane in 0u64..8u64 {
+                                let iw = (ow + lane).to_i64() * 2i64 - pad_w + kx.to_i64()
+                                gather[lane] = input[in_row + iw.to_u64()]
+                            }
+                            let iv = std.simd.f32x8.load_slice(gather.view_of(), 0u64)
+                            for oc in 0u64..c_out {
+                                let wv = weight[(oc * c_in + ic) * 9u64 + ky * 3u64 + kx]
+                                let dst = oc * w_out + ow
+                                let ov = std.simd.f32x8.load_slice(row, dst)
+                                std.simd.f32x8.store_slice(std.simd.f32x8.fma(iv, std.simd.f32x8.splat(wv), ov), mut row, dst)
+                            }
+                            continue
+                        }
+                    }
+                    let lanes = if wide { 8u64 } else { 1u64 }
+                    for lane in 0u64..lanes {
+                        let iw = (ow + lane).to_i64() * 2i64 - pad_w + kx.to_i64()
+                        if iw < 0i64 || iw >= w_in.to_i64() { continue }
+                        let iv = input[in_row + iw.to_u64()]
+                        for oc in 0u64..c_out {
+                            let wv = weight[(oc * c_in + ic) * 9u64 + ky * 3u64 + kx]
+                            row[oc * w_out + ow + lane] = row[oc * w_out + ow + lane] + iv * wv
+                        }
+                    }
+                }
+            }
+        }
+        ow += if wide { 8u64 } else { 1u64 }
+    }
+    if bias.len() >= c_out {
+        for oc in 0u64..c_out {
+            let bv = bias[oc]
+            let bias8 = std.simd.f32x8.splat(bv)
+            let base = oc * w_out
+            let j = 0u64
+            while j + 8u64 <= w_out {
+                let ov = std.simd.f32x8.load_slice(row, base + j)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(ov, bias8), mut row, base + j)
+                j += 8u64
+            }
+            while j < w_out {
+                row[base + j] = row[base + j] + bv
+                j += 1u64
+            }
+        }
+    }
+}
+
+fn conv_stem_s2_mt(
+    input: [f32],
+    weight: [f32],
+    bias: [f32],
+    mut out: [f32],
+    n: u64,
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    c_out: u64,
+    h_out: u64,
+    w_out: u64,
+    pad_h: i64,
+    pad_w: i64,
+) needs { std.tasks.Tasks } {
+    let hw_out = h_out * w_out
+    let rows = n * h_out
+    if rows == 0u64 || w_out == 0u64 || c_out == 0u64 { return () }
+    let workers = std.tasks.Tasks.width()
+    if workers <= 1u64 || rows == 1u64 {
+        let row = Vec.with_capacity<f32>(c_out * w_out)
+        for _i in 0u64..(c_out * w_out) { row.push(0.0f32) }
+        for batch in 0u64..n {
+            for oh in 0u64..h_out {
+                conv_stem_s2_rowbuf(input, weight, bias, mut row.view_of_mut(), c_in, h_in, w_in, c_out, w_out, pad_h, pad_w, batch, oh)
+                for oc in 0u64..c_out {
+                    let dst = ((batch * c_out + oc) * h_out + oh) * w_out
+                    let src = oc * w_out
+                    for j in 0u64..w_out { out[dst + j] = row[src + j] }
+                }
+            }
+        }
+        return ()
+    }
+    let ids = Vec.with_capacity<u64>(rows)
+    for row_id in 0u64..rows { ids.push(row_id) }
+    let parts = std.tasks.par_map(ids.view_of(), |row_id: u64| {
+        let batch = row_id / h_out
+        let oh = row_id % h_out
+        let row = Vec.with_capacity<f32>(c_out * w_out)
+        for _i in 0u64..(c_out * w_out) { row.push(0.0f32) }
+        conv_stem_s2_rowbuf(input, weight, bias, mut row.view_of_mut(), c_in, h_in, w_in, c_out, w_out, pad_h, pad_w, batch, oh)
+        row
+    })
+    for row_id in 0u64..rows {
+        let batch = row_id / h_out
+        let oh = row_id % h_out
+        if parts.get_view(row_id) is .Some(row) {
+            for oc in 0u64..c_out {
+                let dst = ((batch * c_out + oc) * h_out + oh) * w_out
+                let src = oc * w_out
+                let j = 0u64
+                while j + 8u64 <= w_out {
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(row.view_of(), src + j), mut out, dst + j)
+                    j += 8u64
+                }
+                while j < w_out {
+                    out[dst + j] = row[src + j]
+                    j += 1u64
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
 pub fn conv2d_f32_mt(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]) needs { std.tasks.Tasks } {
     if cfg_ints.len() < 14u64 { return () }
     let n = cfg_ints[0u64].to_u64()
@@ -1101,6 +1259,11 @@ pub fn conv2d_f32_mt(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], 
 
     if groups == 1u64 && kh == 3u64 && kw == 3u64 && stride_h == 1i64 && stride_w == 1i64 && dil_h == 1i64 && dil_w == 1i64 {
         conv3x3_mt(input, weight, bias, mut out, n, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w)
+        return ()
+    }
+
+    if groups == 1u64 && c_in <= 4u64 && kh == 3u64 && kw == 3u64 && stride_h == 2i64 && stride_w == 2i64 && dil_h == 1i64 && dil_w == 1i64 {
+        conv_stem_s2_mt(input, weight, bias, mut out, n, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w)
         return ()
     }
 
@@ -1132,6 +1295,28 @@ pub fn conv2d_f32_mt(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], 
             let x_off = bi * c_in * hw
             let y_off = bi * c_out * hw
             conv1x1_f32_mt(input[x_off..(x_off + c_in * hw)], packed.view_of(), bias, mut out[y_off..(y_off + c_out * hw)], c_in, c_out, hw)
+        }
+        return ()
+    }
+    if groups > 1u64 && groups != c_in && kh == 3u64 && kw == 3u64 && stride_h == 1i64 && stride_w == 1i64 && dil_h == 1i64 && dil_w == 1i64 {
+        let cipg = c_in / groups
+        let copg = c_out / groups
+        let hw_in = h_in * w_in
+        let hw_out = h_out * w_out
+        for bi in 0u64..n {
+            for g in 0u64..groups {
+                let x_off = (bi * c_in + g * cipg) * hw_in
+                let w_off = g * copg * cipg * 9u64
+                let y_off = (bi * c_out + g * copg) * hw_out
+                let g_bias = if has_bias { bias[(g * copg)..((g + 1u64) * copg)] } else { bias }
+                conv3x3_mt(
+                    input[x_off..(x_off + cipg * hw_in)],
+                    weight[w_off..(w_off + copg * cipg * 9u64)],
+                    g_bias,
+                    mut out[y_off..(y_off + copg * hw_out)],
+                    1u64, cipg, h_in, w_in, copg, h_out, w_out, pad_h, pad_w,
+                )
+            }
         }
         return ()
     }
