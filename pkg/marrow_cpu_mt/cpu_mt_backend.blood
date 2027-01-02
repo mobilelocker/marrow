@@ -1245,6 +1245,169 @@ fn conv_stem_s2_mt(
 }
 
 @overflow(wrap)
+@overflow(wrap)
+fn pack_im2col_panel(
+    input: [f32],
+    mut packed: [f32],
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    h_out: u64,
+    w_out: u64,
+    pad_h: i64,
+    pad_w: i64,
+    batch: u64,
+    k0: u64,
+    p_len: u64,
+    j0: u64,
+    valid_n: u64,
+) {
+    let hw_out = h_out * w_out
+    for p in 0u64..p_len {
+        let k = k0 + p
+        let ic = k / 9u64
+        let rem = k % 9u64
+        let ky = rem / 3u64
+        let kx = rem % 3u64
+        let dst = p * GEMM_NR
+        for jj in 0u64..valid_n {
+            let spatial = j0 + jj
+            let oh = spatial / w_out
+            let ow = spatial % w_out
+            let ih = oh.to_i64() - pad_h + ky.to_i64()
+            let iw = ow.to_i64() - pad_w + kx.to_i64()
+            let mut_v = 0.0f32
+            if ic < c_in && ih >= 0i64 && ih < h_in.to_i64() && iw >= 0i64 && iw < w_in.to_i64() {
+                mut_v = input[(((batch * c_in + ic) * h_in + ih.to_u64()) * w_in) + iw.to_u64()]
+            }
+            packed[dst + jj] = mut_v
+        }
+        for jj in valid_n..GEMM_NR { packed[dst + jj] = 0.0f32 }
+    }
+}
+
+fn conv3x3_implicit_one(
+    input: [f32],
+    weight: [f32],
+    bias: [f32],
+    mut out: [f32],
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    c_out: u64,
+    h_out: u64,
+    w_out: u64,
+    pad_h: i64,
+    pad_w: i64,
+    batch: u64,
+    jp0: u64,
+    jp1: u64,
+) {
+    let n = h_out * w_out
+    let k = c_in * 9u64
+    let j0 = jp0 * GEMM_NR
+    let j1 = if jp1 * GEMM_NR < n { jp1 * GEMM_NR } else { n }
+    if j0 >= j1 { return () }
+    let chunk_n = j1 - j0
+    for oc in 0u64..c_out {
+        for jj in 0u64..chunk_n { out[oc * chunk_n + jj] = 0.0f32 }
+    }
+    let p0 = 0u64
+    while p0 < k {
+        let p_len = if p0 + GEMM_KC < k { GEMM_KC } else { k - p0 }
+        let a_panel = Vec.with_capacity<f32>(c_out * p_len)
+        for _z in 0u64..(c_out * p_len) { a_panel.push(0.0f32) }
+        for oc in 0u64..c_out {
+            for p in 0u64..p_len { a_panel[oc * p_len + p] = weight[oc * k + p0 + p] }
+        }
+        let jp = jp0
+        while jp < jp1 {
+            let local_j = (jp - jp0) * GEMM_NR
+            let valid_n = if chunk_n - local_j < GEMM_NR { chunk_n - local_j } else { GEMM_NR }
+            let packed = Vec.with_capacity<f32>(p_len * GEMM_NR)
+            for _z in 0u64..(p_len * GEMM_NR) { packed.push(0.0f32) }
+            pack_im2col_panel(input, mut packed.view_of_mut(), c_in, h_in, w_in, h_out, w_out, pad_h, pad_w, batch, p0, p_len, jp * GEMM_NR, valid_n)
+            let oc = 0u64
+            while oc < c_out {
+                let valid_m = if c_out - oc < 6u64 { c_out - oc } else { 6u64 }
+                micro_6x16(a_panel[oc * p_len..(oc * p_len + valid_m * p_len)], p_len, packed.view_of(), p_len, mut out, oc, local_j, chunk_n, valid_m, valid_n, 1.0f32)
+                oc += valid_m
+            }
+            jp += 1u64
+        }
+        p0 += GEMM_KC
+    }
+    if bias.len() >= c_out {
+        for oc in 0u64..c_out {
+            let bv = bias[oc]
+            for jj in 0u64..chunk_n {
+                let idx = oc * chunk_n + jj
+                out[idx] = out[idx] + bv
+            }
+        }
+    }
+}
+
+fn conv3x3_implicit_mt(
+    input: [f32],
+    weight: [f32],
+    bias: [f32],
+    mut out: [f32],
+    n: u64,
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    c_out: u64,
+    h_out: u64,
+    w_out: u64,
+    pad_h: i64,
+    pad_w: i64,
+) needs { std.tasks.Tasks } {
+    let hw = h_out * w_out
+    if n == 0u64 || hw == 0u64 || c_out == 0u64 { return () }
+    let n_panels = (hw + GEMM_NR - 1u64) / GEMM_NR
+    let workers = std.tasks.Tasks.width()
+    for batch in 0u64..n {
+        if workers <= 1u64 || n_panels <= 1u64 {
+            let y_off = batch * c_out * hw
+            conv3x3_implicit_one(input, weight, bias, mut out[y_off..(y_off + c_out * hw)], c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, batch, 0u64, n_panels)
+            continue
+        }
+        let panels_per = if n_panels >= workers * 2u64 { (n_panels + workers - 1u64) / workers } else { 1u64 }
+        let n_chunks = (n_panels + panels_per - 1u64) / panels_per
+        let ids = Vec.with_capacity<u64>(n_chunks)
+        for ci in 0u64..n_chunks { ids.push(ci) }
+        let parts = std.tasks.par_map(ids.view_of(), |ci: u64| {
+            let jp0 = ci * panels_per
+            let jp1 = if jp0 + panels_per < n_panels { jp0 + panels_per } else { n_panels }
+            let j0 = jp0 * GEMM_NR
+            let j1 = if jp1 * GEMM_NR < hw { jp1 * GEMM_NR } else { hw }
+            let chunk_n = if j1 > j0 { j1 - j0 } else { 0u64 }
+            let buf = Vec.with_capacity<f32>(c_out * chunk_n)
+            for _z in 0u64..(c_out * chunk_n) { buf.push(0.0f32) }
+            if chunk_n > 0u64 {
+                conv3x3_implicit_one(input, weight, bias, mut buf.view_of_mut(), c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, batch, jp0, jp1)
+            }
+            buf
+        })
+        for ci in 0u64..n_chunks {
+            let jp0 = ci * panels_per
+            let jp1 = if jp0 + panels_per < n_panels { jp0 + panels_per } else { n_panels }
+            let j0 = jp0 * GEMM_NR
+            let j1 = if jp1 * GEMM_NR < hw { jp1 * GEMM_NR } else { hw }
+            let chunk_n = if j1 > j0 { j1 - j0 } else { 0u64 }
+            if chunk_n == 0u64 { continue }
+            if parts.get_view(ci) is .Some(buf) {
+                for oc in 0u64..c_out {
+                    for jj in 0u64..chunk_n {
+                        out[(batch * c_out + oc) * hw + j0 + jj] = buf[oc * chunk_n + jj]
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn conv2d_f32_mt(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]) needs { std.tasks.Tasks } {
     if cfg_ints.len() < 14u64 { return () }
     let n = cfg_ints[0u64].to_u64()
@@ -1266,7 +1429,12 @@ pub fn conv2d_f32_mt(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], 
     let has_bias = bias.len() >= c_out
 
     if groups == 1u64 && kh == 3u64 && kw == 3u64 && stride_h == 1i64 && stride_w == 1i64 && dil_h == 1i64 && dil_w == 1i64 {
-        conv3x3_mt(input, weight, bias, mut out, n, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w)
+        let hw_gate = h_out * w_out
+        if hw_gate >= 16384u64 && c_in <= 128u64 && c_out <= 64u64 {
+            conv3x3_mt(input, weight, bias, mut out, n, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w)
+        } else {
+            conv3x3_implicit_mt(input, weight, bias, mut out, n, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w)
+        }
         return ()
     }
 
