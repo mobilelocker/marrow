@@ -12,7 +12,15 @@ fn parse_u64(text: str) -> u64 {
     n
 }
 
-fn run_model(model_path: str, input_path: str, out_path: str, profile: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, marrow_core.Backend } {
+fn load_input(path: str, name: str) -> marrow_io.OnnxTensor needs { std.sys.Fs } fails { marrow_core.MarrowError } {
+    let input_bytes = std.sys.Fs.read(path.clone()) catch {
+        _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ppocr_cpu_bench failed to read input" }
+    }
+    let arr = marrow_io.read_npy_f32(input_bytes.view_of())?
+    marrow_io.OnnxTensor { name: name.clone(), dims: move arr.shape, data: move arr.data }
+}
+
+fn run_model(model_path: str, input_paths: [str], out_path: str, out_dir: str, profile: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, marrow_core.Backend } {
     let raw = std.sys.Fs.read(model_path.clone()) catch {
         _ => {
             std.sys.Stdio.write_out("ppocr_cpu_bench failed to read model\n") catch { _ => {} }
@@ -31,22 +39,19 @@ fn run_model(model_path: str, input_path: str, out_path: str, profile: bool) -> 
             return 1u8
         }
     }
-    let input_bytes = std.sys.Fs.read(input_path.clone()) catch {
-        _ => {
-            std.sys.Stdio.write_out("ppocr_cpu_bench failed to read input\n") catch { _ => {} }
-            return 1u8
+    let inputs = Vec.new<marrow_io.OnnxTensor>()
+    for i in 0u64..input_paths.len() {
+        let in_name = if i < prog.input_names.len() { prog.input_names[i].clone() } else { "x" }
+        let loaded = load_input(input_paths[i].clone(), in_name) catch {
+            _ => {
+                std.sys.Stdio.write_out("ppocr_cpu_bench failed to read input\n") catch { _ => {} }
+                return 1u8
+            }
         }
+        inputs.push(move loaded)
     }
-    let arr = marrow_io.read_npy_f32(input_bytes.view_of()) catch {
-        _ => {
-            std.sys.Stdio.write_out("ppocr_cpu_bench failed to parse input npy\n") catch { _ => {} }
-            return 1u8
-        }
-    }
-    let in_name = if prog.input_names.len() > 0u64 { prog.input_names[0u64].clone() } else { "x" }
-    let input = marrow_io.OnnxTensor { name: in_name, dims: move arr.shape, data: move arr.data }
     let t0 = std.perf.now_ns()
-    let (outs, times) = marrow_io.run_onnx_f32_profile(prog, [input]) catch {
+    let (outs, times) = marrow_io.run_onnx_f32_profile(prog, inputs.view_of()) catch {
         err => {
             std.sys.Stdio.write_out("ppocr_cpu_bench run failed ${std.text.show(err)}\n") catch { _ => {} }
             return 1u8
@@ -84,6 +89,23 @@ fn run_model(model_path: str, input_path: str, out_path: str, profile: bool) -> 
             }
         }
     }
+    if !out_dir.is_empty() {
+        for i in 0u64..outs.len() {
+            let npy = marrow_io.write_npy_f32(outs[i].data.view_of(), outs[i].dims.view_of()) catch {
+                _ => {
+                    std.sys.Stdio.write_out("ppocr_cpu_bench failed to encode output\n") catch { _ => {} }
+                    return 1u8
+                }
+            }
+            let path = "${out_dir}/out_${i}.npy"
+            std.sys.Fs.write_atomic(path, npy.view_of()) catch {
+                _ => {
+                    std.sys.Stdio.write_out("ppocr_cpu_bench failed to write output\n") catch { _ => {} }
+                    return 1u8
+                }
+            }
+        }
+    }
     0u8
 }
 
@@ -94,10 +116,26 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 1u8
     }
     let threads = parse_u64(args[0u64])
-    let out_path = if args.len() >= 4u64 && args[3u64] != "profile" { args[3u64].clone() } else { "" }
-    let profile = (args.len() >= 4u64 && args[3u64] == "profile") || (args.len() >= 5u64 && args[4u64] == "profile")
-    if threads <= 1u64 {
-        return provide { marrow_core.Backend.CpuSimd } { run_model(args[1u64].clone(), args[2u64].clone(), out_path, profile) }
+    let input_paths = Vec.new<str>()
+    let out_path = ""
+    let out_dir = ""
+    let profile = false
+    if args.len() >= 3u64 && args[2u64] == "--multi" {
+        if args.len() < 5u64 {
+            std.sys.Stdio.write_out("usage: ppocr_cpu_bench THREADS MODEL.onnx --multi OUTDIR INPUT.npy [INPUT.npy ...] [profile]\n") catch { _ => {} }
+            return 1u8
+        }
+        out_dir = args[3u64].clone()
+        for i in 4u64..args.len() {
+            if args[i] == "profile" { profile = true } else { input_paths.push(args[i].clone()) }
+        }
+    } else {
+        input_paths.push(args[2u64].clone())
+        if args.len() >= 4u64 && args[3u64] != "profile" { out_path = args[3u64].clone() }
+        profile = (args.len() >= 4u64 && args[3u64] == "profile") || (args.len() >= 5u64 && args[4u64] == "profile")
     }
-    provide { std.tasks.PoolTasks, marrow_cpu_mt.CpuMt } { run_model(args[1u64].clone(), args[2u64].clone(), out_path, profile) }
+    if threads <= 1u64 {
+        return provide { marrow_core.Backend.CpuSimd } { run_model(args[1u64].clone(), input_paths.view_of(), out_path, out_dir, profile) }
+    }
+    provide { std.tasks.PoolTasks, marrow_cpu_mt.CpuMt } { run_model(args[1u64].clone(), input_paths.view_of(), out_path, out_dir, profile) }
 }
