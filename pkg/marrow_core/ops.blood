@@ -14,34 +14,120 @@ fn copy_storage_to_f32_slice(storage: Storage, meta: TensorMeta, mut dst: [f32])
     let numel = compute_numel(meta.shape, meta.rank)
     match storage.buf {
         StorageBuf.CpuF32 { data } => {
+            if numel == 0u64 { return () }
             if is_contiguous(meta.shape, meta.strides, meta.rank) {
                 let base = meta.storage_offset.to_u64()
-                for idx in 0u64..numel {
-                    dst[idx] = data[base + idx]
+                let idx = 0u64
+                while idx + 8u64 <= numel {
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(data.view_of(), base + idx), mut dst, idx)
+                    idx += 8u64
                 }
-            } else if meta.rank > 0u8 && meta.strides[meta.rank.to_u64() - 1u64] == 1i64 {
-                // Permuting attention heads keeps each head's features contiguous.
-                // Compute one source offset per row instead of one per element.
-                let width = meta.shape[meta.rank.to_u64() - 1u64]
-                let start = 0u64
-                while start < numel {
-                    let off = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, start)
+                while idx < numel {
+                    dst[idx] = data[base + idx]
+                    idx += 1u64
+                }
+                return ()
+            }
+            let rank = meta.rank.to_u64()
+            if rank > 0u64 && meta.strides[rank - 1u64] == 1i64 {
+                // The logical row is contiguous in storage. Copy each row with SIMD.
+                let width = meta.shape[rank - 1u64]
+                let rows = if width == 0u64 { 0u64 } else { numel / width }
+                let coord = zero_shape()
+                let src = meta.storage_offset
+                for row in 0u64..rows {
+                    let off = src.to_u64()
+                    let dst_row = row * width
                     let j = 0u64
                     while j + 8u64 <= width {
-                        let chunk = std.simd.f32x8.load_slice(data.view_of(), off + j)
-                        std.simd.f32x8.store_slice(chunk, mut dst, start + j)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(data.view_of(), off + j), mut dst, dst_row + j)
                         j += 8u64
                     }
                     while j < width {
-                        dst[start + j] = data[off + j]
+                        dst[dst_row + j] = data[off + j]
                         j += 1u64
                     }
-                    start += width
+                    if rank >= 2u64 {
+                        let axis = rank - 2u64
+                        coord[axis] = coord[axis] + 1u64
+                        src = src + meta.strides[axis]
+                        let walk = axis
+                        while walk > 0u64 && coord[walk] == meta.shape[walk] {
+                            src = src - meta.strides[walk] * meta.shape[walk].to_i64()
+                            coord[walk] = 0u64
+                            let prev = walk - 1u64
+                            coord[prev] = coord[prev] + 1u64
+                            src = src + meta.strides[prev]
+                            walk = prev
+                        }
+                    }
                 }
-            } else {
-                for linear in 0u64..numel {
-                    let off = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
-                    dst[linear] = data[off]
+                return ()
+            }
+            // A permuted axis still has one storage dimension with unit stride.
+            // Load that run with SIMD and scatter it into logical order.
+            let unit_dim = rank
+            for dim in 0u64..rank {
+                if meta.shape[dim] > 1u64 && meta.strides[dim] == 1i64 { unit_dim = dim }
+            }
+            if unit_dim < rank {
+                let width = meta.shape[unit_dim]
+                let logical = contiguous_strides(meta.shape, meta.rank)
+                let outer = numel / width
+                let coord = zero_shape()
+                for _o in 0u64..outer {
+                    let src = meta.storage_offset
+                    let dst_base: u64 = 0u64
+                    for dim in 0u64..rank {
+                        if dim != unit_dim {
+                            src = src + coord[dim].to_i64() * meta.strides[dim]
+                            dst_base = dst_base + coord[dim] * logical[dim].to_u64()
+                        }
+                    }
+                    let step = logical[unit_dim].to_u64()
+                    let j = 0u64
+                    while j + 8u64 <= width {
+                        let chunk = std.simd.f32x8.load_slice(data.view_of(), src.to_u64() + j)
+                        // store_slice needs a contiguous destination, so scatter the eight lanes.
+                        dst[dst_base + (j + 0u64) * step] = chunk.lane(0u64)
+                        dst[dst_base + (j + 1u64) * step] = chunk.lane(1u64)
+                        dst[dst_base + (j + 2u64) * step] = chunk.lane(2u64)
+                        dst[dst_base + (j + 3u64) * step] = chunk.lane(3u64)
+                        dst[dst_base + (j + 4u64) * step] = chunk.lane(4u64)
+                        dst[dst_base + (j + 5u64) * step] = chunk.lane(5u64)
+                        dst[dst_base + (j + 6u64) * step] = chunk.lane(6u64)
+                        dst[dst_base + (j + 7u64) * step] = chunk.lane(7u64)
+                        j += 8u64
+                    }
+                    while j < width {
+                        dst[dst_base + j * step] = data[src.to_u64() + j]
+                        j += 1u64
+                    }
+                    let axis = rank
+                    while axis > 0u64 {
+                        let dim = axis - 1u64
+                        axis = dim
+                        if dim == unit_dim { continue }
+                        coord[dim] = coord[dim] + 1u64
+                        if coord[dim] < meta.shape[dim] { break }
+                        coord[dim] = 0u64
+                    }
+                }
+                return ()
+            }
+            let coord = zero_shape()
+            let src = meta.storage_offset
+            for linear in 0u64..numel {
+                dst[linear] = data[src.to_u64()]
+                let axis = rank
+                while axis > 0u64 {
+                    let dim = axis - 1u64
+                    axis = dim
+                    coord[dim] = coord[dim] + 1u64
+                    src = src + meta.strides[dim]
+                    if coord[dim] < meta.shape[dim] { break }
+                    src = src - meta.strides[dim] * meta.shape[dim].to_i64()
+                    coord[dim] = 0u64
                 }
             }
         }
@@ -62,6 +148,23 @@ pub fn Context.view(mut ctx: Context, t: Tensor, dims: [u64]) -> Tensor fails { 
         fail MarrowError.ShapeMismatch { detail: "view numel mismatch" }
     }
     let new_strides = contiguous_strides(new_shape, new_rank)
+    ctx.register_view(meta.storage_key_raw, meta.storage_offset, new_shape, new_strides, new_rank, meta.dtype, meta.device, false)?
+}
+
+/// Share storage under a new shape and explicit strides. Used by Squeeze and Unsqueeze.
+pub fn Context.view_with_layout(mut ctx: Context, t: Tensor, dims: [u64], strides: [i64]) -> Tensor fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if dims.len() != strides.len() {
+        fail MarrowError.ShapeMismatch { detail: "view layout rank mismatch" }
+    }
+    let (new_shape, new_rank) = shape_from_slice(dims)?
+    if compute_numel(meta.shape, meta.rank) != compute_numel(new_shape, new_rank) {
+        fail MarrowError.ShapeMismatch { detail: "view numel mismatch" }
+    }
+    let new_strides = zero_strides()
+    for i in 0u64..dims.len() { new_strides[i] = strides[i] }
+    let total = ctx.storage_total_elems(meta.storage_key_raw, meta.dtype)?
+    validate_bounds(meta.storage_offset, new_shape, new_strides, new_rank, total)?
     ctx.register_view(meta.storage_key_raw, meta.storage_offset, new_shape, new_strides, new_rank, meta.dtype, meta.device, false)?
 }
 

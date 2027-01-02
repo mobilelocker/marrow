@@ -30,6 +30,32 @@ test "linear rejects malformed ranks and bias before computing the output" {
     }
 }
 
+test "channel-last permutations gather unit-stride runs into logical order" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(2u64)
+        let seq = ctx.arange_f32(0.0f32, 120.0f32, 1.0f32, false) catch { _ => { assert(false); return } }
+        let tensor = ctx.view(seq, [2u64, 3u64, 4u64, 5u64]) catch { _ => { assert(false); return } }
+        let permuted = ctx.permute(tensor, [0i64, 2i64, 3i64, 1i64]) catch { _ => { assert(false); return } }
+        let packed = ctx.contiguous(permuted) catch { _ => { assert(false); return } }
+        let values = ctx.to_f32_vec(packed) catch { _ => { assert(false); return } }
+        for n in 0u64..2u64 {
+            for h in 0u64..4u64 {
+                for w in 0u64..5u64 {
+                    for c in 0u64..3u64 {
+                        let got = values[((n * 4u64 + h) * 5u64 + w) * 3u64 + c]
+                        let expect = (((n * 3u64 + c) * 4u64 + h) * 5u64 + w).to_f32()
+                        assert(got == expect)
+                    }
+                }
+            }
+        }
+        let squeezed = ctx.view_with_layout(packed, [2u64, 4u64, 5u64, 3u64], [60i64, 15i64, 3i64, 1i64]) catch { _ => { assert(false); return } }
+        let unsqueezed = ctx.view_with_layout(squeezed, [2u64, 1u64, 4u64, 5u64, 3u64], [60i64, 60i64, 15i64, 3i64, 1i64]) catch { _ => { assert(false); return } }
+        let back = ctx.to_f32_vec(unsqueezed) catch { _ => { assert(false); return } }
+        assert(back.len() == values.len() && back[7u64] == values[7u64])
+    }
+}
+
 test "head permutations copy contiguous runs plus partial vectors" {
     provide { Backend.CpuSimd } {
         let ctx = Context.default(1u64)

@@ -93,7 +93,16 @@ fn onnx_cpu_eval_resident(
             onnx_change_rank_dims(in_dims.view_of(), axes.view_of(), op == "Unsqueeze", supplied || !axes.is_empty())?
         }
         if new_dims.len() > 8u64 { return false }
-        let y = if op == "Identity" { ctx.alias_tensor(t)? } else { onnx_cpu_view_dims(mut ctx, t, new_dims.view_of())? }
+        let y = if op == "Identity" {
+            ctx.alias_tensor(t)?
+        } else if op == "Squeeze" || op == "Unsqueeze" {
+            let supplied = node.inputs.len() > 1u64 && !node.inputs[1u64].is_empty()
+            let axes = if supplied { onnx_vector(env, prog, inputs, node, 1u64)? } else { attr_ints(node, "axes") }
+            let (_dims, strides) = onnx_change_rank_strides(ctx, t, axes.view_of(), op == "Unsqueeze", supplied || !axes.is_empty())?
+            ctx.view_with_layout(t, new_dims.view_of(), strides.view_of())?
+        } else {
+            onnx_cpu_view_dims(mut ctx, t, new_dims.view_of())?
+        }
         onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
         return true
     }
