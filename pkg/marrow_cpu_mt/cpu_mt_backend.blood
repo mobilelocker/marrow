@@ -695,40 +695,10 @@ pub fn conv1x1_f32_mt(input: [f32], packed: [f32], bias: [f32], mut out: [f32], 
         marrow_core.cpu_conv1x1_packed_f32(input, packed, bias, mut out, c_in, c_out, hw, 0u64, hw)
         return ()
     }
-    let n_chunks = if workers < hw { workers } else { hw }
-    let chunk = (hw + n_chunks - 1u64) / n_chunks
-    let ids = Vec.with_capacity<u64>(n_chunks)
-    for ci in 0u64..n_chunks { ids.push(ci) }
-    let parts = std.tasks.par_map(ids.view_of(), |ci: u64| {
-        let j0 = ci * chunk
-        let j1 = if j0 >= hw { j0 } else if hw - j0 < chunk { hw } else { j0 + chunk }
-        let tile_hw = if j1 > j0 { j1 - j0 } else { 0u64 }
-        let tile = Vec.filled<f32>(c_out * tile_hw, 0.0f32)
-        if tile_hw > 0u64 {
-            // The packed kernel indexes spatial columns against the full `hw`.
-            // Run it on a compact tile by copying the needed input columns first.
-            let compact_in = Vec.filled<f32>(c_in * tile_hw, 0.0f32)
-            for ic in 0u64..c_in {
-                for j in 0u64..tile_hw {
-                    compact_in[ic * tile_hw + j] = input[ic * hw + j0 + j]
-                }
-            }
-            marrow_core.cpu_conv1x1_packed_f32(compact_in.view_of(), packed, bias, mut tile.view_of_mut(), c_in, c_out, tile_hw, 0u64, tile_hw)
-        }
-        tile
+    // Each 6-row panel writes a contiguous output range, so workers need no tile copies.
+    std.tasks.par_for_chunks_mut(mut out, marrow_core.CONV1X1_MR * hw, |ci: u64, mut dst: [f32]| {
+        marrow_core.cpu_conv1x1_panel_chunk_f32(input, packed, bias, mut dst, c_in, c_out, hw, ci)
     })
-    for ci in 0u64..n_chunks {
-        let j0 = ci * chunk
-        let j1 = if j0 >= hw { j0 } else if hw - j0 < chunk { hw } else { j0 + chunk }
-        let tile_hw = if j1 > j0 { j1 - j0 } else { 0u64 }
-        if tile_hw > 0u64 && parts.get_view(ci) is .Some(tile) {
-            for oc in 0u64..c_out {
-                let src = oc * tile_hw
-                let dst = oc * hw + j0
-                for j in 0u64..tile_hw { out[dst + j] = tile[src + j] }
-            }
-        }
-    }
 }
 
 @overflow(wrap)
