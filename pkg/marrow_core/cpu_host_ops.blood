@@ -264,6 +264,185 @@ pub fn cpu_conv3x3_f32(
     }
 }
 
+const CONV1X1_MR: u64 = 6u64
+
+/// Pack `W[c_out, c_in]` into 6-row panels of shape `[panels, c_in, 6]`.
+@overflow(wrap)
+pub fn cpu_pack_conv1x1_f32(weight: [f32], c_out: u64, c_in: u64) -> Vec<f32> {
+    let panels = (c_out + CONV1X1_MR - 1u64) / CONV1X1_MR
+    let packed = Vec.with_capacity<f32>(panels * c_in * CONV1X1_MR)
+    for _i in 0u64..(panels * c_in * CONV1X1_MR) { packed.push(0.0f32) }
+    for panel in 0u64..panels {
+        for k in 0u64..c_in {
+            for r in 0u64..CONV1X1_MR {
+                let oc = panel * CONV1X1_MR + r
+                if oc < c_out {
+                    packed[(panel * c_in + k) * CONV1X1_MR + r] = weight[oc * c_in + k]
+                }
+            }
+        }
+    }
+    packed
+}
+
+@overflow(wrap)
+fn cpu_conv1x1_panel_f32(
+    input: [f32],
+    packed: [f32],
+    bias: [f32],
+    mut out: [f32],
+    c_in: u64,
+    c_out: u64,
+    hw: u64,
+    panel: u64,
+    j0: u64,
+    j1: u64,
+) {
+    let oc0 = panel * CONV1X1_MR
+    let valid_m = if c_out - oc0 < CONV1X1_MR { c_out - oc0 } else { CONV1X1_MR }
+    let has_bias = bias.len() >= c_out
+    let j = j0
+    while j + 16u64 <= j1 {
+        let b0 = if has_bias && valid_m > 0u64 { bias[oc0] } else { 0.0f32 }
+        let b1 = if has_bias && valid_m > 1u64 { bias[oc0 + 1u64] } else { 0.0f32 }
+        let b2 = if has_bias && valid_m > 2u64 { bias[oc0 + 2u64] } else { 0.0f32 }
+        let b3 = if has_bias && valid_m > 3u64 { bias[oc0 + 3u64] } else { 0.0f32 }
+        let b4 = if has_bias && valid_m > 4u64 { bias[oc0 + 4u64] } else { 0.0f32 }
+        let b5 = if has_bias && valid_m > 5u64 { bias[oc0 + 5u64] } else { 0.0f32 }
+        let a00 = std.simd.f32x8.splat(b0)
+        let a01 = std.simd.f32x8.splat(b0)
+        let a10 = std.simd.f32x8.splat(b1)
+        let a11 = std.simd.f32x8.splat(b1)
+        let a20 = std.simd.f32x8.splat(b2)
+        let a21 = std.simd.f32x8.splat(b2)
+        let a30 = std.simd.f32x8.splat(b3)
+        let a31 = std.simd.f32x8.splat(b3)
+        let a40 = std.simd.f32x8.splat(b4)
+        let a41 = std.simd.f32x8.splat(b4)
+        let a50 = std.simd.f32x8.splat(b5)
+        let a51 = std.simd.f32x8.splat(b5)
+        let k = 0u64
+        while k < c_in {
+            let x0 = std.simd.f32x8.load_slice(input, k * hw + j)
+            let x1 = std.simd.f32x8.load_slice(input, k * hw + j + 8u64)
+            let wbase = (panel * c_in + k) * CONV1X1_MR
+            if valid_m > 0u64 {
+                let w0 = std.simd.f32x8.splat(packed[wbase])
+                a00 = std.simd.f32x8.fma(w0, x0, a00)
+                a01 = std.simd.f32x8.fma(w0, x1, a01)
+            }
+            if valid_m > 1u64 {
+                let w1 = std.simd.f32x8.splat(packed[wbase + 1u64])
+                a10 = std.simd.f32x8.fma(w1, x0, a10)
+                a11 = std.simd.f32x8.fma(w1, x1, a11)
+            }
+            if valid_m > 2u64 {
+                let w2 = std.simd.f32x8.splat(packed[wbase + 2u64])
+                a20 = std.simd.f32x8.fma(w2, x0, a20)
+                a21 = std.simd.f32x8.fma(w2, x1, a21)
+            }
+            if valid_m > 3u64 {
+                let w3 = std.simd.f32x8.splat(packed[wbase + 3u64])
+                a30 = std.simd.f32x8.fma(w3, x0, a30)
+                a31 = std.simd.f32x8.fma(w3, x1, a31)
+            }
+            if valid_m > 4u64 {
+                let w4 = std.simd.f32x8.splat(packed[wbase + 4u64])
+                a40 = std.simd.f32x8.fma(w4, x0, a40)
+                a41 = std.simd.f32x8.fma(w4, x1, a41)
+            }
+            if valid_m > 5u64 {
+                let w5 = std.simd.f32x8.splat(packed[wbase + 5u64])
+                a50 = std.simd.f32x8.fma(w5, x0, a50)
+                a51 = std.simd.f32x8.fma(w5, x1, a51)
+            }
+            k += 1u64
+        }
+        if valid_m > 0u64 {
+            std.simd.f32x8.store_slice(a00, mut out, oc0 * hw + j)
+            std.simd.f32x8.store_slice(a01, mut out, oc0 * hw + j + 8u64)
+        }
+        if valid_m > 1u64 {
+            std.simd.f32x8.store_slice(a10, mut out, (oc0 + 1u64) * hw + j)
+            std.simd.f32x8.store_slice(a11, mut out, (oc0 + 1u64) * hw + j + 8u64)
+        }
+        if valid_m > 2u64 {
+            std.simd.f32x8.store_slice(a20, mut out, (oc0 + 2u64) * hw + j)
+            std.simd.f32x8.store_slice(a21, mut out, (oc0 + 2u64) * hw + j + 8u64)
+        }
+        if valid_m > 3u64 {
+            std.simd.f32x8.store_slice(a30, mut out, (oc0 + 3u64) * hw + j)
+            std.simd.f32x8.store_slice(a31, mut out, (oc0 + 3u64) * hw + j + 8u64)
+        }
+        if valid_m > 4u64 {
+            std.simd.f32x8.store_slice(a40, mut out, (oc0 + 4u64) * hw + j)
+            std.simd.f32x8.store_slice(a41, mut out, (oc0 + 4u64) * hw + j + 8u64)
+        }
+        if valid_m > 5u64 {
+            std.simd.f32x8.store_slice(a50, mut out, (oc0 + 5u64) * hw + j)
+            std.simd.f32x8.store_slice(a51, mut out, (oc0 + 5u64) * hw + j + 8u64)
+        }
+        j += 16u64
+    }
+    while j + 8u64 <= j1 {
+        let r = 0u64
+        while r < valid_m {
+            let bv = if has_bias { bias[oc0 + r] } else { 0.0f32 }
+            std.simd.f32x8.store_slice(std.simd.f32x8.splat(bv), mut out, (oc0 + r) * hw + j)
+            r += 1u64
+        }
+        let k = 0u64
+        while k < c_in {
+            let xv = std.simd.f32x8.load_slice(input, k * hw + j)
+            let wbase = (panel * c_in + k) * CONV1X1_MR
+            let rr = 0u64
+            while rr < valid_m {
+                let dst = (oc0 + rr) * hw + j
+                let cv = std.simd.f32x8.load_slice(out, dst)
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.splat(packed[wbase + rr]), xv, cv), mut out, dst)
+                rr += 1u64
+            }
+            k += 1u64
+        }
+        j += 8u64
+    }
+    while j < j1 {
+        let r = 0u64
+        while r < valid_m {
+            let acc = if has_bias { bias[oc0 + r] } else { 0.0f32 }
+            let k = 0u64
+            while k < c_in {
+                acc = acc + packed[(panel * c_in + k) * CONV1X1_MR + r] * input[k * hw + j]
+                k += 1u64
+            }
+            out[(oc0 + r) * hw + j] = acc
+            r += 1u64
+        }
+        j += 1u64
+    }
+}
+
+/// 1x1 NCHW convolution for spatial columns `[j0, j1)` of one batch image.
+/// `input` is `[c_in, hw]`, `out` is `[c_out, hw]`, and `packed` comes from `cpu_pack_conv1x1_f32`.
+@overflow(wrap)
+pub fn cpu_conv1x1_packed_f32(
+    input: [f32],
+    packed: [f32],
+    bias: [f32],
+    mut out: [f32],
+    c_in: u64,
+    c_out: u64,
+    hw: u64,
+    j0: u64,
+    j1: u64,
+) {
+    if hw == 0u64 || c_in == 0u64 || c_out == 0u64 || j0 >= j1 { return () }
+    let panels = (c_out + CONV1X1_MR - 1u64) / CONV1X1_MR
+    for panel in 0u64..panels {
+        cpu_conv1x1_panel_f32(input, packed, bias, mut out, c_in, c_out, hw, panel, j0, j1)
+    }
+}
+
 pub fn cpu_resize_nchw_f32(
     input: [f32], mut out: [f32],
     planes: u64, in_h: u64, in_w: u64, out_h: u64, out_w: u64,

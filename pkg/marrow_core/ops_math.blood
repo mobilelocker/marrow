@@ -658,6 +658,21 @@ pub fn Context.dropout(mut ctx: Context, input: Tensor, p: f32, training: bool) 
     (out_t, mask_t)
 }
 
+/// Pack a 1x1 weight tensor into register-tile panels and keep it with the resident weight.
+pub fn Context.cache_conv1x1_weights(mut ctx: Context, weight: Tensor) -> () fails { MarrowError } {
+    let meta = ctx.resolve_meta(weight)?
+    if meta.rank != 4u8 || meta.shape[2u64] != 1u64 || meta.shape[3u64] != 1u64 { return () }
+    let c_out = meta.shape[0u64]
+    let c_in = meta.shape[1u64]
+    if c_out == 0u64 || c_in == 0u64 || meta.storage_offset != 0i64 { return () }
+    let key = meta.storage_key_raw
+    if ctx.conv1x1_packed.get_view(key) is .Some(_) { return () }
+    let data = ctx.to_f32_vec(weight)?
+    if data.len() != c_out * c_in { return () }
+    let packed = cpu_pack_conv1x1_f32(data.view_of(), c_out, c_in)
+    ctx.conv1x1_packed.insert(key, move packed)
+}
+
 pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Option<Tensor>, stride_h: i64, stride_w: i64, pad_h: i64, pad_w: i64, dil_h: i64, dil_w: i64, groups: i64) -> Tensor needs { Backend } fails { MarrowError } {
     let xm0 = ctx.resolve_meta(input)?
     if dev_is_gpu(xm0.device) {
@@ -689,6 +704,9 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
         check_cpu_f32(bm)?
         b_idx = ctx.storage_index(bm.storage_key_raw)?
         b_off = bm.storage_offset.to_u64()
+    }
+    if groups == 1i64 && kh == 1u64 && kw == 1u64 && stride_h == 1i64 && stride_w == 1i64 && pad_h == 0i64 && pad_w == 0i64 {
+        ctx.cache_conv1x1_weights(w_c)?
     }
     let (out_data, bucket) = ctx.pop_f32_buf(n * c_out * h_out * w_out)
     let x_idx = ctx.storage_index(xm.storage_key_raw)?
@@ -725,25 +743,29 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
                                 mut out_data,
                             )
                         } else if is_1x1 {
+                            let packed_tmp = if ctx.conv1x1_packed.get_view(wm.storage_key_raw) is .Some(_) && w_off == 0u64 {
+                                Vec.new<f32>()
+                            } else {
+                                cpu_pack_conv1x1_f32(w_slice, c_out, c_in)
+                            }
+                            let packed_view: [f32] = if packed_tmp.is_empty() {
+                                let .Some(cached) = ctx.conv1x1_packed.get_view(wm.storage_key_raw) else {
+                                    fail MarrowError.InvalidArchive { detail: "missing packed 1x1 weights" }
+                                }
+                                cached.view_of()
+                            } else {
+                                packed_tmp.view_of()
+                            }
                             for bi in 0u64..n {
                                 let xb = x_off + bi * c_in * hw_in
                                 let ob = bi * c_out * hw_out
-                                Backend.gemm_f32(
-                                    false, false,
-                                    c_out, hw_out, c_in,
-                                    1.0f32, w_slice, c_in,
-                                    x_data[xb..(xb + c_in * hw_in)], hw_out,
-                                    0.0f32, mut out_data[ob..(ob + c_out * hw_out)], hw_out,
+                                Backend.conv1x1_f32(
+                                    x_data[xb..(xb + c_in * hw_in)],
+                                    packed_view,
+                                    b_slice,
+                                    mut out_data[ob..(ob + c_out * hw_out)],
+                                    c_in, c_out, hw_out,
                                 )
-                                if has_b {
-                                    for oc in 0u64..c_out {
-                                        let bv = b_slice[oc]
-                                        let rbase = ob + oc * hw_out
-                                        for p in 0u64..hw_out {
-                                            out_data[rbase + p] = out_data[rbase + p] + bv
-                                        }
-                                    }
-                                }
                             }
                         } else {
                             let need = k_dim * hw_out

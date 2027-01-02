@@ -641,6 +641,9 @@ fn onnx_cpu_get(
         fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing tensor ${name}" }
     }
     let uploaded = ctx.from_f32_slice(a.data.view_of(), a.dims.view_of(), false)?
+    if a.dims.len() == 4u64 && a.dims[2u64] == 1u64 && a.dims[3u64] == 1u64 && a.dims[0u64] > 0u64 && a.dims[1u64] > 0u64 {
+        ctx.cache_conv1x1_weights(uploaded)?
+    }
     ctx_env.insert(name.clone(), uploaded)
     resident.insert(name.clone(), true)
     uploaded
