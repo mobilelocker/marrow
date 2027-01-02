@@ -1725,7 +1725,9 @@ fn onnx_eval_node_cpu(
     if onnx_cpu_keeps_context(op.clone()) && onnx_cpu_eval_resident(prog, inputs, mut env, node, out_name.clone(), mut ctx, mut ctx_env, mut resident, keep_host)? {
         return ()
     }
-    if onnx_cpu_keeps_context(op.clone()) {
+    // Conv reads resident context tensors directly. Copying those activations
+    // back to host first adds a full tensor round trip on every convolution.
+    if onnx_cpu_keeps_context(op.clone()) && op != "Conv" {
         onnx_cpu_sync_inputs(mut ctx, mut env, ctx_env, resident, node)?
     }
     if op == "Gemm" || op == "MatMul" {
