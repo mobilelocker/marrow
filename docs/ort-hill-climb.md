@@ -32,7 +32,7 @@ Heron scores must stay within max abs `1e-3`. Boxes and labels must match for ev
 | fold Conv BatchNormalization and constant affine Mul/Add | 3203.199 | 1346.193 |  | 19.493 | 10.203 |  | kept |
 | SIMD and threaded scalar and channel broadcast | 2204.012 | 768.879 | 6119.132 | 16.184 | 5.403 | 14.836 | kept |
 | direct 3x3 for large maps with at most 64 output channels | 3274.395 | 1660.975 | 5526.759 | 21.680 | 11.982 | 13.155 | kept |
-| resident Add, Mul, and Clip use the SIMD broadcast kernels | 1714.224 | 908.967 | 5492.947 | 10.871 | 6.582 | 13.267 | kept |
+| resident Add, Mul, and Clip use the SIMD broadcast kernels | 1701.587 | 882.289 | 5475.015 | 12.606 | 6.344 | 13.114 | kept |
 
 Baseline parity passed on all cases. Detection max abs stayed under `4e-4`. Recognition logits stayed under `6e-6`, and decoded text matched ONNX Runtime.
 
@@ -42,4 +42,4 @@ This row was measured on main `da250d0`. The same host still runs the previous b
 
 The resident CPU path now sends Add, Mul, and Clip through `Context` and skips the SIMD broadcast kernels. That is the largest remaining gap. At 4 threads detection is Conv `913.711 ms`, Add `749.074 ms`, and Clip `438.819 ms`. Recognition batch 8 is Conv `575.925 ms` and Mul `526.183 ms`. Heron is Conv `3705.879 ms` and MatMul `721.904 ms`.
 
-Same-session medians before this change were detection `3374.926 ms`, recognition `1647.755 ms`, and Heron `5598.674 ms`. After the change they are detection `1714.224 ms`, recognition `908.967 ms`, and Heron `5492.947 ms`. Parity passed. `tools/ppocr_ort_bench.py --guard-det` fails when detection `1888x736` at 4 threads exceeds the recorded baseline by more than 10 percent.
+Same-session medians before this change were detection `3374.926 ms`, recognition `1647.755 ms`, and Heron `5598.674 ms`. After the change, on main with the direct 3x3 kernel, they are detection `1701.587 ms`, recognition `882.289 ms`, and Heron `5475.015 ms`. Parity passed. `tools/ppocr_ort_bench.py --guard-det` fails when detection `1888x736` at 4 threads exceeds the recorded baseline by more than 10 percent.
