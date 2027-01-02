@@ -1,5 +1,10 @@
 {
-  "det_1888x736_t4_ms": 1701.587,
+  "det_1888x736_t4_ratio": 11.487,
   "limit_ratio": 1.10,
-  "note": "5-run median on the hill-climb host after the resident SIMD broadcast fix. The guard fails when a later median exceeds this baseline by more than 10 percent."
+  "threads": 4,
+  "runs": 5,
+  "warmup": 1,
+  "marrow_ms": 1704.978,
+  "ort_ms": 148.421,
+  "note": "Median of 5 warm runs for marrow and ONNX Runtime on detection 1888x736 at 4 threads. The guard fails when a later marrow/ORT ratio exceeds this baseline by more than 10 percent."
 }
