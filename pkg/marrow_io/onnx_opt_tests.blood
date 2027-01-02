@@ -169,6 +169,40 @@ test "onnx Resize reads a resident activation without a host copy" {
     }
 }
 
+test "onnx MaxPool keeps stride and padding on a resident activation" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let nodes = Vec.new<OnnxNode>()
+            nodes.push(onnx_opt_node("Relu", ["x"], "r"))
+            let pool = onnx_opt_node("MaxPool", ["r"], "y")
+            let kernel = Vec.new<i64>()
+            kernel.push(3i64)
+            kernel.push(3i64)
+            let strides = Vec.new<i64>()
+            strides.push(2i64)
+            strides.push(2i64)
+            let pads = Vec.new<i64>()
+            pads.push(1i64)
+            pads.push(1i64)
+            pads.push(1i64)
+            pads.push(1i64)
+            pool.attrs.push(OnnxAttr { name: "kernel_shape", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: move kernel, has_i: false, has_f: false })
+            pool.attrs.push(OnnxAttr { name: "strides", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: move strides, has_i: false, has_f: false })
+            pool.attrs.push(OnnxAttr { name: "pads", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: move pads, has_i: false, has_f: false })
+            nodes.push(move pool)
+            let prog = OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["y"],
+                initializers: Map.new<str, OnnxTensor>(), i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
+            }
+            let x = onnx_test_operand("x", [1u64, 1u64, 2u64, 2u64], [-1.0f32, 2.0f32, 3.0f32, -4.0f32])
+            let outs = run_onnx_f32(prog, [x])?
+            assert(outs.len() == 1u64 && outs[0].data.len() == 1u64)
+            assert(outs[0].dims[2u64] == 1u64 && outs[0].dims[3u64] == 1u64)
+            assert(outs[0].data[0] == 3.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
 test "onnx AveragePool and MaxPool read a resident activation without a host copy" {
     provide { marrow_core.Backend.CpuSimd } {
         try {

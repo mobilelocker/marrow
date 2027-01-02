@@ -44,6 +44,7 @@ layer MockCudaSessionCache(state: view Shared<Mutex<MockSessState>>): marrow_cor
     fn batchnorm_f32(_input: [f32], _scale: [f32], _bias: [f32], _mean: [f32], _variance: [f32], _eps: f32, _batch: u64, _channels: u64, _hw: u64, mut _out: [f32]) {}
     fn im2col_f32(_input: [f32], mut _cols: [f32], _c_in: u64, _h_in: u64, _w_in: u64, _h_out: u64, _w_out: u64, _kh: u64, _kw: u64, _stride_h: i64, _stride_w: i64, _pad_h: i64, _pad_w: i64, _dil_h: i64, _dil_w: i64) {}
     fn resize_nchw_f32(_input: [f32], mut _out: [f32], _planes: u64, _in_h: u64, _in_w: u64, _out_h: u64, _out_w: u64, _y_lo: [i64], _y_hi: [i64], _y_w: [f32], _x_lo: [i64], _x_hi: [i64], _x_w: [f32]) {}
+    fn pool2d_f32(_input: [f32], mut _out: [f32], _is_max: bool, _batch: u64, _channels: u64, _in_h: u64, _in_w: u64, _out_h: u64, _out_w: u64, _kh: u64, _kw: u64, _stride_h: i64, _stride_w: i64, _pad_top: i64, _pad_left: i64, _pad_bottom: i64, _pad_right: i64, _dil_h: i64, _dil_w: i64, _count_include_pad: bool) {}
     fn dev_alloc(_device: marrow_core.Device, byte_len: u64) -> Result<u64, marrow_core.MarrowError> {
         Shared.with_mutex(state, |mut st| {
             let ptr = st.next_ptr
