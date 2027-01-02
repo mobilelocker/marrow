@@ -1091,7 +1091,7 @@ pub fn conv1x1_f32_mt(input: [f32], packed: [f32], bias: [f32], mut out: [f32], 
         return ()
     }
     let workers = std.tasks.Tasks.width()
-    if workers <= 1u64 || hw < 256u64 {
+    if workers <= 1u64 || hw < 32u64 {
         marrow_core.cpu_conv1x1_packed_f32(input, packed, bias, mut out, c_in, c_out, hw, 0u64, hw)
         return ()
     }
