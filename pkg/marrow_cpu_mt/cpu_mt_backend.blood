@@ -1582,6 +1582,201 @@ fn pack_im2col_panel(
     }
 }
 
+@overflow(wrap)
+fn pack_conv_weight_t(
+    weight: [f32],
+    c_out: u64,
+    k: u64,
+    mut packed: [f32],
+) {
+    let n_panels = (c_out + GEMM_NR - 1u64) / GEMM_NR
+    for jp in 0u64..n_panels {
+        let oc0 = jp * GEMM_NR
+        let valid_n = if c_out - oc0 < GEMM_NR { c_out - oc0 } else { GEMM_NR }
+        for kk in 0u64..k {
+            let dst = (jp * k + kk) * GEMM_NR
+            for jj in 0u64..valid_n {
+                packed[dst + jj] = weight[(oc0 + jj) * k + kk]
+            }
+            for jj in valid_n..GEMM_NR { packed[dst + jj] = 0.0f32 }
+        }
+    }
+}
+
+@overflow(wrap)
+fn pack_im2col_rows(
+    input: [f32],
+    mut a: [f32],
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    w_out: u64,
+    pad_h: i64,
+    pad_w: i64,
+    stride_h: i64,
+    stride_w: i64,
+    batch: u64,
+    s0: u64,
+    rows: u64,
+    k0: u64,
+    p_len: u64,
+) {
+    let r = 0u64
+    while r < rows {
+        let spatial = s0 + r
+        let oh = spatial / w_out
+        let ow = spatial % w_out
+        let run = if rows - r < w_out - ow { rows - r } else { w_out - ow }
+        for p in 0u64..p_len {
+            let kk = k0 + p
+            let ic = kk / 9u64
+            let rem = kk % 9u64
+            let ky = rem / 3u64
+            let kx = rem % 3u64
+            let ih = oh.to_i64() * stride_h - pad_h + ky.to_i64()
+            let iw0 = ow.to_i64() * stride_w - pad_w + kx.to_i64()
+            let interior = stride_w == 1i64 && ic < c_in && ih >= 0i64 && ih < h_in.to_i64() && iw0 >= 0i64 && iw0 + run.to_i64() <= w_in.to_i64()
+            if interior {
+                let src = (((batch * c_in + ic) * h_in + ih.to_u64()) * w_in) + iw0.to_u64()
+                let j = 0u64
+                while j + 8u64 <= run {
+                    let v = std.simd.f32x8.load_slice(input, src + j)
+                    for lane in 0u64..8u64 {
+                        a[(r + j + lane) * p_len + p] = std.simd.f32x8.lane(v, lane)
+                    }
+                    j += 8u64
+                }
+                while j < run {
+                    a[(r + j) * p_len + p] = input[src + j]
+                    j += 1u64
+                }
+            } else {
+                for j in 0u64..run {
+                    let owj = ow + j
+                    let iw = owj.to_i64() * stride_w - pad_w + kx.to_i64()
+                    let mut_v = 0.0f32
+                    if ic < c_in && ih >= 0i64 && ih < h_in.to_i64() && iw >= 0i64 && iw < w_in.to_i64() {
+                        mut_v = input[(((batch * c_in + ic) * h_in + ih.to_u64()) * w_in) + iw.to_u64()]
+                    }
+                    a[(r + j) * p_len + p] = mut_v
+                }
+            }
+        }
+        r += run
+    }
+}
+
+fn conv3x3_transpose_rows(
+    input: [f32],
+    packed_w: [f32],
+    bias: [f32],
+    mut out: [f32],
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    c_out: u64,
+    h_out: u64,
+    w_out: u64,
+    pad_h: i64,
+    pad_w: i64,
+    stride_h: i64,
+    stride_w: i64,
+    batch: u64,
+    s0: u64,
+    rows: u64,
+) {
+    if rows == 0u64 || c_out == 0u64 { return () }
+    let k = c_in * 9u64
+    let n_panels = (c_out + GEMM_NR - 1u64) / GEMM_NR
+    let tile = Vec.filled<f32>(6u64 * c_out, 0.0f32)
+    let a_panel = Vec.filled<f32>(6u64 * GEMM_KC, 0.0f32)
+    let r0 = 0u64
+    while r0 < rows {
+        let tile_m = if rows - r0 < 6u64 { rows - r0 } else { 6u64 }
+        for i in 0u64..(tile_m * c_out) { tile[i] = 0.0f32 }
+        let p0 = 0u64
+        while p0 < k {
+            let p_len = if p0 + GEMM_KC < k { GEMM_KC } else { k - p0 }
+            pack_im2col_rows(input, mut a_panel.view_of_mut(), c_in, h_in, w_in, w_out, pad_h, pad_w, stride_h, stride_w, batch, s0 + r0, tile_m, p0, p_len)
+            for jp in 0u64..n_panels {
+                let oc0 = jp * GEMM_NR
+                let valid_n = if c_out - oc0 < GEMM_NR { c_out - oc0 } else { GEMM_NR }
+                let panel = packed_w[(jp * k * GEMM_NR + p0 * GEMM_NR)..(jp * k * GEMM_NR + (p0 + p_len) * GEMM_NR)]
+                micro_6x16(a_panel[0u64..(tile_m * p_len)], p_len, panel, p_len, mut tile, 0u64, oc0, c_out, tile_m, valid_n, 1.0f32)
+            }
+            p0 += GEMM_KC
+        }
+        let has_bias = bias.len() >= c_out
+        for oc in 0u64..c_out {
+            let bv = if has_bias { bias[oc] } else { 0.0f32 }
+            for r in 0u64..tile_m {
+                out[oc * rows + r0 + r] = tile[r * c_out + oc] + bv
+            }
+        }
+        r0 += tile_m
+    }
+}
+
+fn conv3x3_transpose_mt(
+    input: [f32],
+    weight: [f32],
+    bias: [f32],
+    mut out: [f32],
+    n: u64,
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    c_out: u64,
+    h_out: u64,
+    w_out: u64,
+    pad_h: i64,
+    pad_w: i64,
+    stride_h: i64,
+    stride_w: i64,
+) needs { std.tasks.Tasks } {
+    let hw = h_out * w_out
+    if n == 0u64 || hw == 0u64 || c_out == 0u64 { return () }
+    let k = c_in * 9u64
+    let n_panels = (c_out + GEMM_NR - 1u64) / GEMM_NR
+    let packed_w = Vec.filled<f32>(n_panels * k * GEMM_NR, 0.0f32)
+    pack_conv_weight_t(weight, c_out, k, mut packed_w.view_of_mut())
+    let workers = std.tasks.Tasks.width()
+    for batch in 0u64..n {
+        let y_off = batch * c_out * hw
+        if workers <= 1u64 || hw < 6u64 {
+            let full = Vec.filled<f32>(c_out * hw, 0.0f32)
+            conv3x3_transpose_rows(input, packed_w.view_of(), bias, mut full.view_of_mut(), c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, stride_h, stride_w, batch, 0u64, hw)
+            for i in 0u64..(c_out * hw) { out[y_off + i] = full[i] }
+            continue
+        }
+        let rows_per = ((hw + workers - 1u64) / workers + 5u64) / 6u64 * 6u64
+        let n_chunks = (hw + rows_per - 1u64) / rows_per
+        let ids = Vec.with_capacity<u64>(n_chunks)
+        for ci in 0u64..n_chunks { ids.push(ci) }
+        let parts = std.tasks.par_map(ids.view_of(), |ci: u64| {
+            let s0 = ci * rows_per
+            let rows = if s0 >= hw { 0u64 } else if hw - s0 < rows_per { hw - s0 } else { rows_per }
+            let buf = Vec.filled<f32>(c_out * rows, 0.0f32)
+            if rows > 0u64 {
+                conv3x3_transpose_rows(input, packed_w.view_of(), bias, mut buf.view_of_mut(), c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, stride_h, stride_w, batch, s0, rows)
+            }
+            buf
+        })
+        for ci in 0u64..n_chunks {
+            let s0 = ci * rows_per
+            let rows = if s0 >= hw { 0u64 } else if hw - s0 < rows_per { hw - s0 } else { rows_per }
+            if rows == 0u64 { continue }
+            if parts.get_view(ci) is .Some(buf) {
+                for oc in 0u64..c_out {
+                    for r in 0u64..rows {
+                        out[y_off + oc * hw + s0 + r] = buf[oc * rows + r]
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn conv3x3_implicit_one(
     input: [f32],
     weight: [f32],
@@ -1740,7 +1935,9 @@ pub fn conv2d_f32_mt(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], 
 
     if groups == 1u64 && kh == 3u64 && kw == 3u64 && dil_h == 1i64 && dil_w == 1i64 && stride_h == 1i64 && stride_w == 1i64 {
         let hw_gate = h_out * w_out
-        if hw_gate >= 16384u64 && c_in <= 128u64 && c_out <= 64u64 {
+        if c_out <= 64u64 && c_out % GEMM_NR == 0u64 && hw_gate >= 4096u64 && c_in > 4u64 {
+            conv3x3_transpose_mt(input, weight, bias, mut out, n, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, stride_h, stride_w)
+        } else if hw_gate >= 16384u64 && c_in <= 128u64 && c_out <= 64u64 {
             conv3x3_mt(input, weight, bias, mut out, n, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w)
         } else {
             conv3x3_implicit_mt(input, weight, bias, mut out, n, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, stride_h, stride_w)
@@ -1748,7 +1945,11 @@ pub fn conv2d_f32_mt(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], 
         return ()
     }
     if groups == 1u64 && c_in > 4u64 && kh == 3u64 && kw == 3u64 && stride_h == 2i64 && stride_w == 2i64 && dil_h == 1i64 && dil_w == 1i64 {
-        conv3x3_implicit_mt(input, weight, bias, mut out, n, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, stride_h, stride_w)
+        if c_out <= 64u64 && c_out % GEMM_NR == 0u64 && h_out * w_out >= 4096u64 {
+            conv3x3_transpose_mt(input, weight, bias, mut out, n, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, stride_h, stride_w)
+        } else {
+            conv3x3_implicit_mt(input, weight, bias, mut out, n, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, stride_h, stride_w)
+        }
         return ()
     }
 
