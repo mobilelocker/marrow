@@ -32,7 +32,7 @@ Load path: safetensors into `marrow_vision`. The decode loop is autoregressive a
 
 `predict_page` scales the page to 144 DPI, resizes page height to 1024 when needed, crops each table, runs TableFormer, matches text cells, and scales boxes back to the input image. Both page resizes use OpenCV `INTER_AREA`. Downscale uses the area kernel. Upscale uses the bilinear coefficients OpenCV selects for `INTER_AREA`. The 448 crop resize stays the bilinear path used by docling `T.Resize`.
 
-Text cells use top-left boxes in the input image. Empty strings are dropped. Matching uses intersection over the text-cell area, then the docling post-processor.
+Text cells use top-left boxes in the input image. Empty strings are dropped. Matching uses intersection over the text-cell area, then the docling post-processor, including column alignment, pdf-box alignment, and orphan recovery into the row and column bands.
 
 CLI for a smoke check:
 
