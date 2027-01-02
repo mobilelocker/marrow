@@ -545,17 +545,16 @@ fn onnx_apply_fused_conv_act(mut ctx: marrow_core.Context, node: view OnnxNode, 
     let act = onnx_fused_act_name(node)
     if act == "" { return y }
     if act == "Relu" { return ctx.relu(y)? }
-    let alpha = attr_f(node, "marrow_fused_alpha", 1.0f32 / 6.0f32)
+    if act == "HardSwish" { return ctx.hardswish(y)? }
+    let alpha = attr_f(node, "marrow_fused_alpha", 0.2f32)
     let beta = attr_f(node, "marrow_fused_beta", 0.5f32)
     let meta = ctx.resolve_meta(y)?
     if meta.device != marrow_core.Device.Cpu {
-        if act == "HardSwish" { return ctx.hardswish(y)? }
         return ctx.hardsigmoid(y)?
     }
     let xv = ctx.to_f32_vec(y)?
     let out = Vec.filled<f32>(xv.len(), 0.0f32)
-    let kind = if act == "HardSwish" { 3u8 } else { 4u8 }
-    marrow_core.Backend.unary_f32(kind, alpha, beta, xv.view_of(), mut out.view_of_mut())
+    marrow_core.Backend.unary_f32(4u8, alpha, beta, xv.view_of(), mut out.view_of_mut())
     let dims = Vec.with_capacity<u64>(meta.rank.to_u64())
     for ax in 0u64..meta.rank.to_u64() { dims.push(meta.shape[ax]) }
     ctx.from_f32_slice(out.view_of(), dims.view_of(), false)?

@@ -702,9 +702,22 @@ pub fn Context.hardswish(mut ctx: Context, a: Tensor) -> Tensor needs { Backend 
     if dev_is_gpu(meta.device) {
         return ctx.dev_unary(a, DEV_UNARY_HARDSWISH, 0.0f32, 0.0f32)?
     }
-    let xv = ctx.to_f32_vec(a)?
-    let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
-    Backend.unary_f32(3u8, 1.0f32 / 6.0f32, 0.5f32, xv.view_of(), mut out_data.view_of_mut())
+    let numel = compute_numel(meta.shape, meta.rank)
+    let a_idx = ctx.storage_index(meta.storage_key_raw)?
+    let (out_data, bucket) = ctx.pop_f32_buf(numel)
+    let storages_view = ctx.storages.values_view()
+    match storages_view[a_idx].buf {
+        StorageBuf.CpuF32 { data: a_data } => {
+            if is_contiguous(meta.shape, meta.strides, meta.rank) {
+                let off = meta.storage_offset.to_u64()
+                Backend.unary_f32(3u8, 1.0f32 / 6.0f32, 0.5f32, a_data[off..(off + numel)], mut out_data.view_of_mut())
+            } else {
+                let xv = ctx.to_f32_vec(a)?
+                Backend.unary_f32(3u8, 1.0f32 / 6.0f32, 0.5f32, xv.view_of(), mut out_data.view_of_mut())
+            }
+        }
+        _ => fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }
+    }
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }
 
