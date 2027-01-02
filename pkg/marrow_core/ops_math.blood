@@ -709,7 +709,14 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
     if groups == 1i64 && kh == 1u64 && kw == 1u64 && stride_h == 1i64 && stride_w == 1i64 && pad_h == 0i64 && pad_w == 0i64 {
         ctx.cache_conv1x1_weights(w_c)?
     }
-    let (out_data, bucket) = ctx.pop_f32_buf(n * c_out * h_out * w_out)
+    let out_numel = n * c_out * h_out * w_out
+    let (out_data, bucket) = ctx.take_f32_reuse(out_numel)
+    if out_data.len() != out_numel {
+        out_data.clear()
+        for _idx in 0u64..out_numel {
+            out_data.push(0.0f32)
+        }
+    }
     let x_idx = ctx.storage_index(xm.storage_key_raw)?
     let w_idx = ctx.storage_index(wm.storage_key_raw)?
     let x_off = xm.storage_offset.to_u64()

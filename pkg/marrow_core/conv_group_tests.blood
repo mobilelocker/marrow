@@ -110,3 +110,47 @@ test "groups 2 conv matches the scalar kernel within 1e-5" {
         } catch { _ => assert(false) }
     }
 }
+
+test "reused conv output buffers match the scalar kernel" {
+    provide { Backend.CpuSimd } {
+        try {
+            let ctx = Context.default(1u64)
+            let x = fill_seq(1u64 * 3u64 * 8u64 * 8u64, 0.05f32)
+            let w1 = fill_seq(4u64 * 3u64 * 1u64 * 1u64, 0.03f32)
+            let b1 = fill_seq(4u64, 0.02f32)
+            let xt = ctx.from_f32_slice(x.view_of(), [1u64, 3u64, 8u64, 8u64], false)?
+            let wt1 = ctx.from_f32_slice(w1.view_of(), [4u64, 3u64, 1u64, 1u64], false)?
+            let bt1 = ctx.from_f32_slice(b1.view_of(), [4u64], false)?
+            let y1 = ctx.conv2d(xt, wt1, .Some(bt1), 1i64, 1i64, 0i64, 0i64, 1i64, 1i64, 1i64)?
+            let got1 = ctx.to_f32_vec(y1)?
+            let want1 = conv_ref(x.view_of(), w1.view_of(), b1.view_of(), 1u64, 3u64, 8u64, 8u64, 4u64, 1u64, 1u64, 1i64, 0i64, 1u64)
+            assert(got1.len() == want1.len())
+            for i in 0u64..got1.len() {
+                assert(std.f32.abs(got1[i] - want1[i]) < 1.0e-5f32)
+            }
+            ctx.unpin_and_release(y1)?
+            let y1b = ctx.conv2d(xt, wt1, .Some(bt1), 1i64, 1i64, 0i64, 0i64, 1i64, 1i64, 1i64)?
+            let got1b = ctx.to_f32_vec(y1b)?
+            for i in 0u64..got1b.len() {
+                assert(std.f32.abs(got1b[i] - want1[i]) < 1.0e-5f32)
+            }
+            let w3 = fill_seq(5u64 * 3u64 * 3u64 * 3u64, 0.02f32)
+            let b3 = fill_seq(5u64, 0.01f32)
+            let wt3 = ctx.from_f32_slice(w3.view_of(), [5u64, 3u64, 3u64, 3u64], false)?
+            let bt3 = ctx.from_f32_slice(b3.view_of(), [5u64], false)?
+            let y3 = ctx.conv2d(xt, wt3, .Some(bt3), 2i64, 2i64, 1i64, 1i64, 1i64, 1i64, 1i64)?
+            let got3 = ctx.to_f32_vec(y3)?
+            let want3 = conv_ref(x.view_of(), w3.view_of(), b3.view_of(), 1u64, 3u64, 8u64, 8u64, 5u64, 3u64, 3u64, 2i64, 1i64, 1u64)
+            assert(got3.len() == want3.len())
+            for i in 0u64..got3.len() {
+                assert(std.f32.abs(got3[i] - want3[i]) < 1.0e-5f32)
+            }
+            ctx.unpin_and_release(y3)?
+            let y3b = ctx.conv2d(xt, wt3, .Some(bt3), 2i64, 2i64, 1i64, 1i64, 1i64, 1i64, 1i64)?
+            let got3b = ctx.to_f32_vec(y3b)?
+            for i in 0u64..got3b.len() {
+                assert(std.f32.abs(got3b[i] - want3[i]) < 1.0e-5f32)
+            }
+        } catch { _ => assert(false) }
+    }
+}
