@@ -120,3 +120,24 @@ test "onnx optimizer folds decomposed HardSwish into Conv" {
         } catch { _ => assert(false) }
     }
 }
+
+test "onnx Conv reads a resident activation without a host copy" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let inits = Map.new<str, OnnxTensor>()
+            inits.insert("w", onnx_test_operand("w", [1u64, 1u64, 1u64, 1u64], [2.0f32]))
+            let nodes = Vec.new<OnnxNode>()
+            nodes.push(onnx_opt_node("Relu", ["x"], "r"))
+            nodes.push(onnx_opt_node("Conv", ["r", "w"], "y"))
+            let prog = OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["y"],
+                initializers: inits, i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
+            }
+            let x = onnx_test_operand("x", [1u64, 1u64, 1u64, 4u64], [-1.0f32, 2.0f32, 3.0f32, -4.0f32])
+            let outs = run_onnx_f32(prog, [x])?
+            assert(outs.len() == 1u64 && outs[0].data.len() == 4u64)
+            assert(outs[0].data[0] == 0.0f32 && outs[0].data[1] == 4.0f32)
+            assert(outs[0].data[2] == 6.0f32 && outs[0].data[3] == 0.0f32)
+        } catch { _ => assert(false) }
+    }
+}
