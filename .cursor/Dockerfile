@@ -22,7 +22,7 @@ ENV HF_HOME=/opt/marrow/models/hf
 ENV SENTENCE_TRANSFORMERS_HOME=/opt/marrow/models/minilm
 ENV CUDA_VISIBLE_DEVICES=
 ENV MARROW_CPU_ONLY=1
-ENV PATH=/usr/local/cuda-12.8/bin:/opt/blood/bin:/usr/local/bin:/usr/bin:/bin
+ENV PATH=/usr/local/cuda-12.8/bin:/opt/blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
