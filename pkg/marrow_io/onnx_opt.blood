@@ -256,7 +256,78 @@ pub fn onnx_optimize_program(move prog: OnnxProgram) -> OnnxProgram {
         cur = next
         again = changed
     }
-    onnx_opt_fuse_conv_act(onnx_opt_drop_passthrough(move cur))
+    onnx_opt_fuse_conv_act(onnx_opt_fuse_hardswish(onnx_opt_drop_passthrough(move cur)))
+}
+
+fn onnx_opt_scalar(prog: view OnnxProgram, name: str, value: f32) -> bool {
+    let .Some(t) = onnx_opt_const(prog, name.clone()) else { return false }
+    if t.data.len() != 1u64 { return false }
+    let d = t.data[0] - value
+    d <= 0.000001f32 && d >= -0.000001f32
+}
+
+fn onnx_opt_consumers(prog: view OnnxProgram, name: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0u64..prog.nodes.len() {
+        for j in 0u64..prog.nodes[i].inputs.len() {
+            if prog.nodes[i].inputs[j] == name { out.push(i) }
+        }
+    }
+    out
+}
+
+/// Fold Conv -> Add(3) -> Clip(0, 6) -> Mul -> Div(6) into a HardSwish epilogue.
+fn onnx_opt_fuse_hardswish(move prog: OnnxProgram) -> OnnxProgram {
+    let drop = Map.new<u64, bool>()
+    for i in 0u64..prog.nodes.len() {
+        if prog.nodes[i].op_type != "Conv" || prog.nodes[i].outputs.is_empty() { continue }
+        if onnx_fused_act_name(prog.nodes[i]) != "" { continue }
+        let conv_out = prog.nodes[i].outputs[0u64].clone()
+        if onnx_opt_is_graph_output(prog, conv_out.clone()) { continue }
+        let conv_users = onnx_opt_consumers(prog, conv_out.clone())
+        if conv_users.len() != 2u64 { continue }
+        let ai = conv_users[0u64]
+        let mul_guess = conv_users[1u64]
+        if prog.nodes[ai].op_type != "Add" {
+            ai = conv_users[1u64]
+            mul_guess = conv_users[0u64]
+        }
+        if prog.nodes[ai].op_type != "Add" || prog.nodes[mul_guess].op_type != "Mul" || prog.nodes[ai].outputs.is_empty() { continue }
+        let add_other = onnx_opt_other_input(prog.nodes[ai], conv_out.clone())
+        if !onnx_opt_scalar(prog, add_other, 3.0f32) { continue }
+        let add_out = prog.nodes[ai].outputs[0u64].clone()
+        if onnx_opt_is_graph_output(prog, add_out.clone()) { continue }
+        if onnx_opt_consumer_count(prog, add_out.clone()) != 1u64 { continue }
+        let clip_i_raw = onnx_opt_consumer_index(prog, add_out.clone())
+        if clip_i_raw < 0i64 { continue }
+        let clip_i = clip_i_raw.to_u64()
+        let mul_i = mul_guess
+        if prog.nodes[clip_i].op_type != "Clip" { continue }
+        if prog.nodes[clip_i].inputs.len() < 3u64 || prog.nodes[clip_i].outputs.is_empty() { continue }
+        if !onnx_opt_scalar(prog, prog.nodes[clip_i].inputs[1u64].clone(), 0.0f32) { continue }
+        if !onnx_opt_scalar(prog, prog.nodes[clip_i].inputs[2u64].clone(), 6.0f32) { continue }
+        let clip_out = prog.nodes[clip_i].outputs[0u64].clone()
+        if onnx_opt_consumer_count(prog, clip_out.clone()) != 1u64 { continue }
+        if prog.nodes[mul_i].outputs.is_empty() { continue }
+        let mul_in0 = prog.nodes[mul_i].inputs[0u64].clone()
+        let mul_in1 = prog.nodes[mul_i].inputs[1u64].clone()
+        if !((mul_in0 == conv_out && mul_in1 == clip_out) || (mul_in0 == clip_out && mul_in1 == conv_out)) { continue }
+        let mul_out = prog.nodes[mul_i].outputs[0u64].clone()
+        if onnx_opt_consumer_count(prog, mul_out.clone()) != 1u64 { continue }
+        let div_i = onnx_opt_consumer_index(prog, mul_out.clone())
+        if div_i < 0i64 { continue }
+        let di = div_i.to_u64()
+        if prog.nodes[di].op_type != "Div" || prog.nodes[di].inputs.len() < 2u64 || prog.nodes[di].outputs.is_empty() { continue }
+        if prog.nodes[di].inputs[0u64] != mul_out { continue }
+        if !onnx_opt_scalar(prog, prog.nodes[di].inputs[1u64].clone(), 6.0f32) { continue }
+        prog.nodes[i].outputs[0u64] = prog.nodes[di].outputs[0u64].clone()
+        prog.nodes[i] = onnx_opt_set_fused_act(onnx_opt_clone_node(prog.nodes[i]), "HardSwish", 1.0f32 / 6.0f32, 0.5f32)
+        drop.insert(ai, true)
+        drop.insert(clip_i, true)
+        drop.insert(mul_i, true)
+        drop.insert(di, true)
+    }
+    onnx_opt_drop_nodes(move prog, drop)
 }
 
 fn onnx_opt_set_fused_act(move node: OnnxNode, move act: str, alpha: f32, beta: f32) -> OnnxNode {
