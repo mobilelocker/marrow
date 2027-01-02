@@ -298,10 +298,15 @@ pub fn Context.clamp(mut ctx: Context, a: Tensor, min_val: f32, max_val: f32) ->
     let storages_view = ctx.storages.values_view()
     match storages_view[a_idx].buf {
         StorageBuf.CpuF32 { data: a_data } => {
-            for linear in 0u64..numel {
-                let ai = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
-                let v = a_data[ai]
-                out_data[linear] = if v < min_val { min_val } else if v > max_val { max_val } else { v }
+            if is_contiguous(meta.shape, meta.strides, meta.rank) {
+                let off = meta.storage_offset.to_u64()
+                cpu_clamp_f32(a_data[off..(off + numel)], min_val, max_val, mut out_data)
+            } else {
+                for linear in 0u64..numel {
+                    let ai = flat_index(meta.storage_offset, meta.shape, meta.strides, meta.rank, linear)
+                    let v = a_data[ai]
+                    out_data[linear] = if v < min_val { min_val } else if v > max_val { max_val } else { v }
+                }
             }
         }
         _ => fail MarrowError.DTypeMismatch { expected: DType.F32, got: meta.dtype }

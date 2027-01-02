@@ -428,6 +428,26 @@ fn binary_f32_op(mut ctx: Context, a: Tensor, b: Tensor, op_kind: u8) -> Tensor 
                         let a_sl = a_data[a_off..(a_off + numel)]
                         let b_sl = b_data[b_off..(b_off + numel)]
                         Backend.binary_f32(op_kind, a_sl, b_sl, mut out_data)
+                    } else if a_contig && b_contig && numel > 0u64 && (compute_numel(a_meta.shape, a_meta.rank) == 1u64 || b_numel == 1u64) {
+                        let a_n = compute_numel(a_meta.shape, a_meta.rank)
+                        if b_numel == 1u64 && a_n == numel {
+                            Backend.channel_f32(op_kind, a_data[a_off..(a_off + numel)], b_data[b_off..(b_off + 1u64)], mut out_data, 1u64, 1u64, numel)
+                        } else if a_n == 1u64 && b_numel == numel && (op_kind == 0u8 || op_kind == 2u8) {
+                            Backend.channel_f32(op_kind, b_data[b_off..(b_off + numel)], a_data[a_off..(a_off + 1u64)], mut out_data, 1u64, 1u64, numel)
+                        } else if a_n == 1u64 && b_numel == numel {
+                            cpu_scalar_lhs_f32(op_kind, a_data[a_off], b_data[b_off..(b_off + numel)], mut out_data)
+                        } else {
+                            let a_bst = broadcast_strides(a_meta.shape, a_meta.strides, a_meta.rank, out_shape, out_rank)
+                            let b_bst = broadcast_strides(b_meta.shape, b_meta.strides, b_meta.rank, out_shape, out_rank)
+                            for linear in 0u64..numel {
+                                let ai = flat_index(a_meta.storage_offset, out_shape, a_bst, out_rank, linear)
+                                let bi = flat_index(b_meta.storage_offset, out_shape, b_bst, out_rank, linear)
+                                if op_kind == 0u8 { out_data[linear] = a_data[ai] + b_data[bi] }
+                                else if op_kind == 1u8 { out_data[linear] = a_data[ai] - b_data[bi] }
+                                else if op_kind == 2u8 { out_data[linear] = a_data[ai] * b_data[bi] }
+                                else { out_data[linear] = a_data[ai] / b_data[bi] }
+                            }
+                        }
                     } else if a_contig && b_contig && out_rank == 4u8 && numel > 0u64 {
                         let channels = out_shape[1u64]
                         let hw = out_shape[2u64] * out_shape[3u64]

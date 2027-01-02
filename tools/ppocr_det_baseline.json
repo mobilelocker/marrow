@@ -1,0 +1,5 @@
+{
+  "det_1888x736_t4_ms": 1714.224,
+  "limit_ratio": 1.10,
+  "note": "5-run median on the hill-climb host after the resident SIMD broadcast fix. The guard fails when a later median exceeds this baseline by more than 10 percent."
+}
