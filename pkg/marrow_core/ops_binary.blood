@@ -137,8 +137,24 @@ pub fn Context.remainder_scalar(mut ctx: Context, a: Tensor, s: f32) -> Tensor f
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }
 
-pub fn Context.remainder_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor fails { MarrowError } {
+pub fn Context.remainder_tensor(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) {
+        let q = ctx.div(a, b)?
+        let f = ctx.floor(q)?
+        let scaled = ctx.mul(b, f)?
+        return ctx.sub(a, scaled)?
+    }
     binary_extra_f32_op(mut ctx, a, b, 5u8)?
+}
+
+pub fn Context.fmod_tensor_device(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) {
+        let q = ctx.div(a, b)?
+        let t = ctx.mul(ctx.sign(q)?, ctx.floor(ctx.abs(q)?)?)?
+        let scaled = ctx.mul(b, t)?
+        return ctx.sub(a, scaled)?
+    }
+    ctx.fmod_tensor(a, b)?
 }
 
 pub fn Context.atan2(mut ctx: Context, y: Tensor, x: Tensor) -> Tensor fails { MarrowError } {

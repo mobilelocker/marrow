@@ -18,3 +18,27 @@ test "CUDA memory info and driver version skip without a GPU" {
         assert(peak >= 0u64)
     }
 }
+
+test "CUDA floor and amax match CPU and skip without a GPU" {
+    provide { CudaSys, Cuda } {
+        let major: i32 = 0i32
+        let minor: i32 = 0i32
+        let vram: i32 = 0i32
+        if CudaSys.device_info(mut major, mut minor, mut vram) != 0i32 {
+            return
+        }
+        provide { marrow_core.Backend.Cuda } {
+            let ctx = marrow_core.Context.default(0u64)
+            try {
+                let cpu = ctx.from_f32_slice([1.2f32, -1.7f32, 3.0f32, 0.5f32], [2u64, 2u64], false)?
+                let gpu = ctx.to_device_backend(cpu, marrow_core.Device.Cuda { index: 0u8 })?
+                let flo = ctx.to_f32_vec(ctx.to_device_backend(ctx.floor(gpu)?, marrow_core.Device.Cpu)?)?
+                assert(flo[0u64] == 1.0f32 && flo[1u64] == -2.0f32)
+                let mx = ctx.to_f32_vec(ctx.to_device_backend(ctx.amax(gpu, [1i64], false)?, marrow_core.Device.Cpu)?)?
+                assert(mx[0u64] == 1.2f32 && mx[1u64] == 3.0f32)
+            } catch {
+                _ => { assert(false) }
+            }
+        }
+    }
+}

@@ -317,6 +317,7 @@ fn onnx_sess_run_graph(
             } else if !is_on {
                 onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
+            } else if onnx_gpu_decode_node(mut sess.ctx, prog, inputs, mut env, mut dev_env, mut on_dev, node, sess.target)? {
             } else {
                 used_cpu = true
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, in0)?
@@ -912,6 +913,7 @@ fn onnx_sess_run_graph(
                 onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
+        } else if onnx_gpu_decode_node(mut sess.ctx, prog, inputs, mut env, mut dev_env, mut on_dev, node, sess.target)? {
         } else {
             used_cpu = true
             for ii in 0u64..node.inputs.len() {

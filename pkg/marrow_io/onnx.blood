@@ -2450,6 +2450,7 @@ pub fn run_onnx_device(
                 onnx_eval_node_cpu(prog, inputs, mut env, node, mut ctx, mut cpu_env, mut cpu_resident, true)?
                 on_dev.insert(out_name, false)
             }
+        } else if onnx_gpu_decode_node(mut ctx, prog, inputs, mut env, mut dev_env, mut on_dev, node, target)? {
         } else {
             for ii in 0u64..node.inputs.len() {
                 let key = node.inputs[ii].clone()

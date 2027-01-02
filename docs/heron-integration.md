@@ -108,7 +108,7 @@ Rules implemented here:
 
 `heron_run_page_device` sends the ONNX graph through `run_onnx_device`. `GridSample` has a CUDA kernel and a CPU kernel. This development VM has no GPU, so CUDA numerics and residency are unverified. Integer label decode must stay on the integer path. The session already keeps int64 metadata on the host when both operands are host tensors.
 
-On the current session, these Heron nodes still leave the device path: `ReduceMax`, `TopK`, `Expand`, `Tile`, `GatherElements`, non-scalar `Gather`, `Equal`, `Not`, `Mod`, `And`, and `Cast` when the source tensor is already on device. `Shape` stays on the host by design. The convolution and deformable-attention body has device kernels for `Conv`, `MatMul`, `LayerNormalization`, `Softmax`, `GridSample`, `Resize` and the elementwise ops.
+`ReduceMax`, `TopK`, `Expand`, `Tile`, `Gather`, `GatherElements`, `Equal`, `Not`, `Mod`, `And` and integer `Cast` now have device routes. `Shape` stays on the host by design. Small index tensors can still cross to the host to become int64 gather indices. This VM has no GPU, so those device routes are compile-checked and CPU-tested only.
 
 ## bloodling-serve handoff
 

@@ -81,7 +81,10 @@ pub fn Context.expm1(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fa
     if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_unary(a, DEV_UNARY_EXPM1, 0.0f32, 0.0f32)? }
     unary_extra_f32(mut ctx, a, 10u8)?
 }
-pub fn Context.floor(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 11u8)? }
+pub fn Context.floor(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_unary(a, DEV_UNARY_FLOOR, 0.0f32, 0.0f32)? }
+    unary_extra_f32(mut ctx, a, 11u8)?
+}
 pub fn Context.log10(mut ctx: Context, a: Tensor) -> Tensor fails { MarrowError } { unary_extra_f32(mut ctx, a, 12u8)? }
 pub fn Context.log1p(mut ctx: Context, a: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
     if dev_is_gpu(ctx.resolve_meta(a)?.device) { return ctx.dev_unary(a, DEV_UNARY_LOG1P, 0.0f32, 0.0f32)? }

@@ -197,6 +197,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "        case 26: return exp(x)-1.0f; case 27: return log(1.0f+x); case 28: return d_erf(x);\n"
 "        case 29: return x>0.0f ? 1.0f : (x<0.0f ? -1.0f : 0.0f);\n"
 "        case 30: return x>0.0f ? 1.0f : 0.0f;\n"
+"        case 32: return floor(x);\n"
 "        default: return x;\n"
 "    }\n"
 "}\n"
