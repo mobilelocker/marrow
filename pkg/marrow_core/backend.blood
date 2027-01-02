@@ -31,6 +31,7 @@ pub service Backend {
     fn gemm_f32(trans_a: bool, trans_b: bool, m: u64, n: u64, k: u64, alpha: f32, a: [f32], lda: u64, b: [f32], ldb: u64, beta: f32, mut c: [f32], ldc: u64);
     fn sdpa_f32(q: [f32], k: [f32], v: [f32], heads: u64, kv_heads: u64, seq_q: u64, seq_k: u64, head_dim: u64, is_causal: bool, scale: f32, mut out: [f32]);
     fn conv2d_f32(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]);
+    fn conv1x1_f32(input: [f32], packed: [f32], bias: [f32], mut out: [f32], c_in: u64, c_out: u64, hw: u64);
     fn copy_f32(src: [f32], mut dst: [f32]);
     fn binary_f32(kind: u8, lhs: [f32], rhs: [f32], mut out: [f32]);
     fn channel_f32(kind: u8, input: [f32], channel: [f32], mut out: [f32], batch: u64, channels: u64, hw: u64);
@@ -642,6 +643,10 @@ pub layer Backend.CpuSimd: Backend {
     }
 
     @overflow(wrap)
+    fn conv1x1_f32(input: [f32], packed: [f32], bias: [f32], mut out: [f32], c_in: u64, c_out: u64, hw: u64) {
+        cpu_conv1x1_packed_f32(input, packed, bias, mut out, c_in, c_out, hw, 0u64, hw)
+    }
+
     fn conv2d_f32(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], mut out: [f32]) {
         if cfg_ints.len() < 14u64 {
             return ()
@@ -715,6 +720,21 @@ pub layer Backend.CpuSimd: Backend {
                         }
                     }
                 }
+            }
+            return ()
+        }
+        if groups == 1u64 && kh == 1u64 && kw == 1u64 && stride_h == 1i64 && stride_w == 1i64 && pad_h == 0i64 && pad_w == 0i64 {
+            let packed = cpu_pack_conv1x1_f32(weight, c_out, c_in)
+            for b in 0u64..n {
+                let x_off = b * c_in * hw_out
+                let y_off = b * c_out * hw_out
+                cpu_conv1x1_packed_f32(
+                    input[x_off..(x_off + c_in * hw_out)],
+                    packed.view_of(),
+                    bias,
+                    mut out[y_off..(y_off + c_out * hw_out)],
+                    c_in, c_out, hw_out, 0u64, hw_out,
+                )
             }
             return ()
         }

@@ -36,6 +36,8 @@ Heron scores must stay within max abs `1e-3`. Boxes and labels must match for ev
 | blocked GEMM for NN products with K at least 256 | 1674.015 | 782.601 | 3971.316 | 11.172 | 5.670 | 9.514 | kept |
 | SIMD row copies in stride-1 im2col | 1708.729 | 797.993 | 3862.207 | 11.788 | 5.787 | 9.462 | kept |
 | fuse Conv with Relu, HardSwish, or HardSigmoid | 1588.250 | 709.466 | 3980.449 | 14.528 | 5.334 | 9.559 | kept |
+| send wide small-K GEMM through the blocked kernel | 1922.597 | 757.043 | 4028.771 | 16.995 | 5.482 | 9.670 | reverted |
+| packed 1x1 convolution with cached weight panels | 1520.510 | 603.905 | 3535.245 | 10.784 | 4.397 | 8.523 | kept |
 
 Baseline parity passed on all cases. Detection max abs stayed under `4e-4`. Recognition logits stayed under `6e-6`, and decoded text matched ONNX Runtime.
 
@@ -54,3 +56,7 @@ Stride-1 im2col copies each interior output row with SIMD loads. A same-session 
 BatchNormalization and constant affine folding were already in the load optimizer. One detection BatchNormalization remains because it follows an Add, not a Conv. The next change fuses a following Relu, HardSwish, or HardSigmoid into Conv and runs HardSwish and HardSigmoid with SIMD. A same-session check moved detection from `1784.6 ms` to `1745.5 ms` and recognition batch 8 from `860.3 ms` to `795.8 ms`. Heron stayed within noise because its Relu nodes follow Add. The fixed benchmark medians are detection `1588.250 ms`, recognition `709.466 ms`, and Heron `3980.449 ms`. Parity passed.
 
 The CI detection guard now times marrow and ONNX Runtime on the same `1888x736` graph at 4 threads. Each side uses the median of 5 warm runs. The recorded ratio baseline is `11.487`. The guard fails when a later ratio is more than 10 percent worse than that baseline.
+
+Sending wide GEMM products with `K` below `256` through the blocked kernel made detection slower, from `1672.047 ms` to `1922.597 ms` at 4 threads. That trial was reverted. It counts as one iteration under 3 percent.
+
+The dedicated 1x1 kernel packs each weight into 6-row panels, caches those panels with the resident weight, and splits the spatial axis across threads. No im2col buffer is built. At 4 threads the fixed benchmark medians are detection `1520.510 ms`, recognition `603.905 ms`, and Heron `3535.245 ms`. Parity passed.

@@ -9,6 +9,7 @@ layer MockCudaHostRead: Backend {
     fn gemm_f32(_trans_a: bool, _trans_b: bool, _m: u64, _n: u64, _k: u64, _alpha: f32, _a: [f32], _lda: u64, _b: [f32], _ldb: u64, _beta: f32, mut _c: [f32], _ldc: u64) {}
     fn sdpa_f32(_q: [f32], _k: [f32], _v: [f32], _heads: u64, _kv_heads: u64, _seq_q: u64, _seq_k: u64, _head_dim: u64, _is_causal: bool, _scale: f32, mut _out: [f32]) {}
     fn conv2d_f32(_input: [f32], _weight: [f32], _bias: [f32], _cfg_ints: [i64], mut _out: [f32]) {}
+    fn conv1x1_f32(_input: [f32], _packed: [f32], _bias: [f32], mut _out: [f32], _c_in: u64, _c_out: u64, _hw: u64) {}
     fn copy_f32(src: [f32], mut dst: [f32]) {
         for i in 0u64..src.len() { dst[i] = src[i] }
     }
