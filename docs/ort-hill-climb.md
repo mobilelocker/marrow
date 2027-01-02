@@ -31,7 +31,12 @@ Heron scores must stay within max abs `1e-3`. Boxes and labels must match for ev
 | baseline | 3997.096 | 2158.886 |  | 25.461 | 15.653 |  | kept |
 | fold Conv BatchNormalization and constant affine Mul/Add | 3203.199 | 1346.193 |  | 19.493 | 10.203 |  | kept |
 | SIMD and threaded scalar and channel broadcast | 2204.012 | 768.879 | 6119.132 | 16.184 | 5.403 | 14.836 | kept |
+| direct 3x3 for large maps with at most 64 output channels | 3274.395 | 1660.975 | 5526.759 | 21.680 | 11.982 | 13.155 | kept |
 
 Baseline parity passed on all cases. Detection max abs stayed under `4e-4`. Recognition logits stayed under `6e-6`, and decoded text matched ONNX Runtime.
 
-At 4 threads the remaining detection time is Mul `1509.514 ms` and Conv `1363.443 ms`. Recognition batch 8 is Mul `1238.758 ms` and Conv `570.134 ms`.
+The direct 3x3 path runs only when the output map has at least `16384` pixels, at most `128` input channels, and at most `64` output channels. That covers the detection `24x96x3x3` maps and leaves recognition and Heron on the existing im2col path.
+
+This row was measured on main `da250d0`. The same host still runs the previous broadcast binary at detection `2252 ms`, so the absolute times above are not comparable with the earlier rows. On that main, the same-session medians were detection `3668.409 ms`, recognition `1664.907 ms`, and Heron `5534.089 ms`. The direct kernel cut detection by about `11%`. Recognition and Heron stayed flat. Parity passed on every case.
+
+The resident CPU path now sends Add, Mul, and Clip through `Context` and skips the SIMD broadcast kernels. That is the largest remaining gap. At 4 threads detection is Conv `913.711 ms`, Add `749.074 ms`, and Clip `438.819 ms`. Recognition batch 8 is Conv `575.925 ms` and Mul `526.183 ms`. Heron is Conv `3705.879 ms` and MatMul `721.904 ms`.

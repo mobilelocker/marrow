@@ -149,6 +149,27 @@ test "CpuMt depthwise and grouped conv match CpuSimd" {
         assert(std.f32.abs(mt_dw[i] - simd_dw[i]) < 1.0e-5f32)
         assert(std.f32.abs(mt_g[i] - simd_g[i]) < 1.0e-5f32)
     }
+
+    let c3_in = 3u64
+    let c3_out = 4u64
+    let h3 = 8u64
+    let w3 = 11u64
+    let x3 = mt_fill(c3_in * h3 * w3, 0.06f32)
+    let w3x3 = mt_fill(c3_out * c3_in * 9u64, 0.04f32)
+    let b3 = mt_fill(c3_out, 0.03f32)
+    let cfg3 = [1i64, 3i64, 8i64, 11i64, 4i64, 3i64, 3i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64]
+    let out3 = c3_out * h3 * w3
+    let simd3 = Vec.filled<f32>(out3, 0.0f32)
+    let mt3 = Vec.filled<f32>(out3, 0.0f32)
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.conv2d_f32(x3.view_of(), w3x3.view_of(), b3.view_of(), cfg3, mut simd3.view_of_mut())
+    }
+    provide { std.tasks.PoolTasks, CpuMt } {
+        marrow_core.Backend.conv2d_f32(x3.view_of(), w3x3.view_of(), b3.view_of(), cfg3, mut mt3.view_of_mut())
+    }
+    for i in 0u64..out3 {
+        assert(std.f32.abs(mt3[i] - simd3[i]) < 1.0e-5f32)
+    }
 }
 
 test "CpuMt GEMM matches CpuSimd on a conv-sized product" {
