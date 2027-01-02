@@ -668,6 +668,42 @@ fn Context.take_f32_capacity(mut ctx: Context, numel: u64) -> (Vec<f32>, u64) {
     (data, bucket)
 }
 
+// Recycled buffers keep their previous length. Callers that overwrite every
+// element can skip the zero fill when the length already matches.
+fn Context.take_f32_reuse(mut ctx: Context, numel: u64) -> (Vec<f32>, u64) {
+    let byte_len = numel * 4u64
+    let bucket_opt = bucket_for_bytes(byte_len)
+    let bucket = match bucket_opt {
+        .Some(b) => b
+        .None => NUM_BUCKETS
+    }
+    let cap_bytes = match bucket_opt {
+        .Some(b) => bucket_byte_cap(b)
+        .None => byte_len
+    }
+    let cap_elems = cap_bytes / 4u64
+    let data = if bucket < NUM_BUCKETS {
+        let hit = true
+        let popped = ctx.free_f32_buckets[bucket].pop() catch {
+            NotFound => {
+                hit = false
+                Vec.with_capacity<f32>(cap_elems)
+            }
+        }
+        if hit {
+            if ctx.pool_cached_bytes >= cap_bytes {
+                ctx.pool_cached_bytes -= cap_bytes
+            } else {
+                ctx.pool_cached_bytes = 0u64
+            }
+        }
+        popped
+    } else {
+        Vec.with_capacity<f32>(cap_elems)
+    }
+    (data, bucket)
+}
+
 pub fn Context.pop_f32_buf(mut ctx: Context, numel: u64) -> (Vec<f32>, u64) {
     let (data, bucket) = ctx.take_f32_capacity(numel)
     for _idx in 0u64..numel {
