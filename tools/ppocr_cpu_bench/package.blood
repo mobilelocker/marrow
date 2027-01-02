@@ -1,9 +1,9 @@
-/// Synthetic PP-OCR detection timing harness for CPU kernels.
+/// Real PP-OCRv4 CPU timing harness. Models stay outside the repository.
 Package {
     name: "ppocr_cpu_bench"
     version: "0.3.10"
     entry: "ppocr_cpu_bench.main"
-    caps: [.Stdio, .Env, .Scheduler]
+    caps: [.Stdio, .Fs, .Env, .Scheduler]
     deps: [
         Dep { name: "marrow_core" }
         Dep { name: "marrow_io" }

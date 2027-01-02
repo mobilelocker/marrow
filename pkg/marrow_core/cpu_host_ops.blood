@@ -132,28 +132,9 @@ pub fn cpu_im2col_f32(
             let out_h_base = (row - row0) * hw_out + oh * w_out
             if ih >= 0i64 && ih < h_in.to_i64() {
                 let ih_base = x_c_base + ih.to_u64() * w_in
-                if stride_w == 1i64 && dil_w == 1i64 {
-                    let iw0 = kx_off
-                    let ow_start: u64 = if iw0 < 0i64 { (0i64 - iw0).to_u64() } else { 0u64 }
-                    let max_ow_i = w_in.to_i64() - iw0
-                    let ow_end: u64 = if max_ow_i <= 0i64 { 0u64 } else if max_ow_i.to_u64() < w_out { max_ow_i.to_u64() } else { w_out }
-                    for ow in 0u64..ow_start { cols[out_h_base + ow] = 0.0f32 }
-                    let ow = ow_start
-                    while ow + 8u64 <= ow_end {
-                        let iv = std.simd.f32x8.load_slice(input, ih_base + (ow.to_i64() + iw0).to_u64())
-                        std.simd.f32x8.store_slice(iv, mut cols, out_h_base + ow)
-                        ow += 8u64
-                    }
-                    while ow < ow_end {
-                        cols[out_h_base + ow] = input[ih_base + (ow.to_i64() + iw0).to_u64()]
-                        ow += 1u64
-                    }
-                    for ow in ow_end..w_out { cols[out_h_base + ow] = 0.0f32 }
-                } else {
-                    for ow in 0u64..w_out {
-                        let iw = ow.to_i64() * stride_w + kx_off
-                        cols[out_h_base + ow] = if iw >= 0i64 && iw < w_in.to_i64() { input[ih_base + iw.to_u64()] } else { 0.0f32 }
-                    }
+                for ow in 0u64..w_out {
+                    let iw = ow.to_i64() * stride_w + kx_off
+                    cols[out_h_base + ow] = if iw >= 0i64 && iw < w_in.to_i64() { input[ih_base + iw.to_u64()] } else { 0.0f32 }
                 }
             } else {
                 for ow in 0u64..w_out { cols[out_h_base + ow] = 0.0f32 }
