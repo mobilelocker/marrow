@@ -20,6 +20,84 @@ test "heron preprocess emits 640 square NCHW and original size" {
     } catch { _ => assert(false) }
 }
 
+layer MockCudaHeronRead: marrow_core.Backend {
+    fn add_f32(_lhs: [f32], _rhs: [f32], mut _out: [f32]) {}
+    fn rmsnorm_f32(_input: [f32], _weight: [f32], _eps: f32, mut _out: [f32]) {}
+    fn layernorm_f32(_input: [f32], _weight: [f32], _bias: [f32], _eps: f32, mut _out: [f32], mut _mean_out: [f32], mut _rstd_out: [f32]) {}
+    fn softmax_f32(_input: [f32], _rows: u64, _cols: u64, mut _out: [f32]) {}
+    fn gemm_f32(_trans_a: bool, _trans_b: bool, _m: u64, _n: u64, _k: u64, _alpha: f32, _a: [f32], _lda: u64, _b: [f32], _ldb: u64, _beta: f32, mut _c: [f32], _ldc: u64) {}
+    fn sdpa_f32(_q: [f32], _k: [f32], _v: [f32], _heads: u64, _kv_heads: u64, _seq_q: u64, _seq_k: u64, _head_dim: u64, _is_causal: bool, _scale: f32, mut _out: [f32]) {}
+    fn conv2d_f32(_input: [f32], _weight: [f32], _bias: [f32], _cfg_ints: [i64], mut _out: [f32]) {}
+    fn copy_f32(src: [f32], mut dst: [f32]) {
+        for i in 0u64..src.len() { dst[i] = src[i] }
+    }
+    fn binary_f32(_kind: u8, _lhs: [f32], _rhs: [f32], mut _out: [f32]) {}
+    fn channel_f32(_kind: u8, _input: [f32], _channel: [f32], mut _out: [f32], _batch: u64, _channels: u64, _hw: u64) {}
+    fn unary_f32(_kind: u8, _alpha: f32, _beta: f32, _input: [f32], mut _out: [f32]) {}
+    fn batchnorm_f32(_input: [f32], _scale: [f32], _bias: [f32], _mean: [f32], _variance: [f32], _eps: f32, _batch: u64, _channels: u64, _hw: u64, mut _out: [f32]) {}
+    fn im2col_f32(_input: [f32], mut _cols: [f32], _c_in: u64, _h_in: u64, _w_in: u64, _h_out: u64, _w_out: u64, _kh: u64, _kw: u64, _stride_h: i64, _stride_w: i64, _pad_h: i64, _pad_w: i64, _dil_h: i64, _dil_w: i64) {}
+    fn resize_nchw_f32(_input: [f32], mut _out: [f32], _planes: u64, _in_h: u64, _in_w: u64, _out_h: u64, _out_w: u64, _y_lo: [i64], _y_hi: [i64], _y_w: [f32], _x_lo: [i64], _x_hi: [i64], _x_w: [f32]) {}
+    fn dev_alloc(_device: marrow_core.Device, _byte_len: u64) -> Result<u64, marrow_core.MarrowError> {
+        .Err(marrow_core.MarrowError.UnsupportedOp { name: "mock heron read does not allocate" })
+    }
+    fn dev_free(_device: marrow_core.Device, _ptr_raw: u64, _byte_len: u64) {}
+    fn dev_transfer(_device: marrow_core.Device, kind: u8, _dst_ptr: u64, _src_ptr: u64, _host_in: [u8], mut host_out: [u8], byte_len: u64) -> Result<(), marrow_core.MarrowError> {
+        if kind != marrow_core.DEV_XFER_D2H {
+            return .Err(marrow_core.MarrowError.UnsupportedOp { name: "mock heron read expects a device to host copy" })
+        }
+        let count = byte_len / 4u64
+        for i in 0u64..count {
+            let bits = std.f32.to_bits(if i == 0u64 { 0.9f32 } else { 0.1f32 })
+            let base = i * 4u64
+            host_out[base] = (bits & 0xFFu32).to_u8()
+            host_out[base + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+            host_out[base + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+            host_out[base + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+        }
+        .Ok(())
+    }
+    fn dev_exec(_device: marrow_core.Device, op_id: u16, _dtype: marrow_core.DType, _ptrs: [u64], _ints: [i64], _floats: [f32]) -> Result<(), marrow_core.MarrowError> {
+        .Err(marrow_core.MarrowError.UnsupportedOp { name: "mock heron read does not run device op ${op_id}" })
+    }
+    fn dev_sync(_device: marrow_core.Device) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+}
+
+test "heron decode reads CUDA scores boxes and labels through a host copy" {
+    provide { MockCudaHeronRead } {
+        let ctx = marrow_core.Context.default(3u64)
+        let score_shape = [300u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let box_shape = [300u64, 4u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let scores_dev = ctx.register_external_tensor(0xA11u64, 1200u64, score_shape, 1u8, marrow_core.DType.F32, marrow_core.Device.Cuda { index: 0u8 }, 0u32, true)
+        let rejected = false
+        let _ignored = ctx.to_f32_vec(scores_dev) catch { err => {
+            match err {
+                marrow_core.MarrowError.DeviceMismatch { .. } => { rejected = true }
+                _ => {}
+            }
+            Vec.new<f32>()
+        } }
+        assert(rejected)
+        try {
+            let labels = ctx.to_f32_vec_host(ctx.register_external_tensor(0xA12u64, 1200u64, score_shape, 1u8, marrow_core.DType.F32, marrow_core.Device.Cuda { index: 0u8 }, 0u32, true))?
+            let boxes = ctx.to_f32_vec_host(ctx.register_external_tensor(0xA13u64, 4800u64, box_shape, 2u8, marrow_core.DType.F32, marrow_core.Device.Cuda { index: 0u8 }, 0u32, true))?
+            let scores = ctx.to_f32_vec_host(scores_dev)?
+            assert(scores.len() == 300u64 && boxes.len() == 1200u64 && labels.len() == 300u64)
+            assert(scores[0u64] == 0.9f32 && scores[1u64] == 0.1f32)
+            let dets = heron_decode(
+                marrow_io.OnnxTensor { name: "labels", dims: [1u64, 300u64], data: move labels },
+                marrow_io.OnnxTensor { name: "boxes", dims: [1u64, 300u64, 4u64], data: move boxes },
+                marrow_io.OnnxTensor { name: "scores", dims: [1u64, 300u64], data: move scores },
+                100u64, 100u64, 0.3f32,
+            )?
+            assert(dets.len() == 1u64 && dets[0u64].score == 0.9f32)
+            let clusters = heron_postprocess(dets.view_of(), 100u64, 100u64)
+            assert(clusters.len() == 1u64)
+        } catch {
+            _ => { assert(false) }
+        }
+    }
+}
+
 test "heron postprocess remaps title and drops low confidence text" {
     let dets = Vec.new<HeronDetection>()
     dets.push(HeronDetection { label_id: 10i64, label: "title", score: 0.90f32, l: 10.0f32, t: 10.0f32, r: 100.0f32, b: 40.0f32 })

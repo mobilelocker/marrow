@@ -38,8 +38,7 @@ fn onnx_dev_indices(
         if meta.dtype == marrow_core.DType.I64 {
             return td
         }
-        let host = ctx.to_device_backend(td, marrow_core.Device.Cpu)?
-        let vals_f = ctx.to_f32_vec(host)?
+        let vals_f = ctx.to_f32_vec_host(td)?
         let vals = Vec.with_capacity<i64>(vals_f.len())
         for i in 0u64..vals_f.len() { vals.push(vals_f[i].to_i64()) }
         let dims = Vec.new<u64>()

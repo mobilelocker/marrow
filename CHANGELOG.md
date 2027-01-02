@@ -5,6 +5,7 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 ## [Unreleased]
 
 - Run ONNX `AveragePool` on device with `ceil_mode`, `count_include_pad`, dilation, and asymmetric pads.
+- Copy Heron CUDA outputs with `to_host` and `to_f32_vec_host` before decode reads scores, boxes, and labels.
 
 - Keep Heron CPU activations in the ONNX `Context` across `Relu`, `Add`, `Mul`, `MatMul`, `Reshape`, `GridSample`, `Concat`, `Split` and `LayerNormalization`. NCHW channel broadcasts use the backend channel kernel.
 - Run Heron decode ops `ReduceMax`, `TopK`, `Expand`, `Tile`, `Gather`, `GatherElements`, `Equal`, `Not`, `Mod`, `And` and integer `Cast` on the CUDA device path.
