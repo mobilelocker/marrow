@@ -42,6 +42,8 @@ Heron scores must stay within max abs `1e-3`. Boxes and labels must match for ev
 | fuse Add with a following Relu | 1488.442 | 561.940 | 3865.297 | 13.726 | 4.250 | 9.363 | reverted |
 | SIMD spatial mean for GlobalAveragePool | 1426.629 | 602.905 | 3705.346 | 9.760 | 4.313 | 8.836 | kept |
 | split packed 1x1 panels across threads without tile copies | 1427.742 | 602.062 | 3751.607 | 8.978 | 4.318 | 9.113 | kept |
+| write depthwise planes straight into the output | 1357.427 | 590.772 | 3699.549 |  |  |  | reverted |
+| walk strided copies with an odometer | 1383.521 | 609.694 | 3616.060 |  |  |  | reverted |
 
 Baseline parity passed on all cases. Detection max abs stayed under `4e-4`. Recognition logits stayed under `6e-6`, and decoded text matched ONNX Runtime.
 
@@ -64,3 +66,18 @@ The CI detection guard now times marrow and ONNX Runtime on the same `1888x736` 
 Sending wide GEMM products with `K` below `256` through the blocked kernel made detection slower, from `1672.047 ms` to `1922.597 ms` at 4 threads. That trial was reverted. It counts as one iteration under 3 percent.
 
 The dedicated 1x1 kernel packs each weight into 6-row panels, caches those panels with the resident weight, and splits the spatial axis across threads. No im2col buffer is built. At 4 threads the fixed benchmark medians are detection `1520.510 ms`, recognition `603.905 ms`, and Heron `3535.245 ms`. Parity passed.
+
+Writing depthwise planes straight into the output did not hold a gain across repeats. Walking strided copies with an odometer was also flat. Both trials were reverted. Those two trials, plus the panel-parallel 1x1 change whose detection gain stayed under 3 percent, are three consecutive iterations under 3 percent. The climb stops on main `fc88d81`.
+
+## Final table
+
+Five-run medians on main `fc88d81`. Parity passed on every case.
+
+| Case | threads | marrow ms | ORT ms | ratio |
+| --- | ---: | ---: | ---: | ---: |
+| det 1888x736 | 1 | 2389.459 | 341.402 | 6.999 |
+| det 1888x736 | 4 | 1246.775 | 117.056 | 10.651 |
+| rec 8 | 1 | 776.389 | 524.650 | 1.480 |
+| rec 8 | 4 | 565.451 | 138.297 | 4.089 |
+| heron 640 | 1 | 8471.810 | 1185.218 | 7.148 |
+| heron 640 | 4 | 3673.483 | 419.639 | 8.754 |
