@@ -4,6 +4,7 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+- Keep ONNX session initializers on device across forwards and free them on session close. Heron serving uses that session, and device `GatherElements` casts float indices to int64 on device.
 - Run ONNX `AveragePool` on device with `ceil_mode`, `count_include_pad`, dilation, and asymmetric pads.
 - Copy Heron CUDA outputs with `to_host` and `to_f32_vec_host` before decode reads scores, boxes, and labels.
 

@@ -1,0 +1,180 @@
+/// Mock CUDA coverage for ONNX session weight residency.
+namespace marrow_io
+
+struct MockSessState {
+    next_ptr: u64
+    h2d_bytes: u64
+    h2d_calls: u64
+    mem: Map<u64, Vec<u8>>
+}
+
+fn mock_sess_load_f32(buf: [u8], index: u64) -> f32 {
+    let base = index * 4u64
+    let bits = (buf[base].to_u32())
+        | (buf[base + 1u64].to_u32() << 8u32)
+        | (buf[base + 2u64].to_u32() << 16u32)
+        | (buf[base + 3u64].to_u32() << 24u32)
+    std.f32.from_bits(bits)
+}
+
+fn mock_sess_store_f32(mut buf: [u8], index: u64, value: f32) {
+    let bits = std.f32.to_bits(value)
+    let base = index * 4u64
+    buf[base] = (bits & 255u32).to_u8()
+    buf[base + 1u64] = ((bits >> 8u32) & 255u32).to_u8()
+    buf[base + 2u64] = ((bits >> 16u32) & 255u32).to_u8()
+    buf[base + 3u64] = ((bits >> 24u32) & 255u32).to_u8()
+}
+
+layer MockCudaSessionCache(state: view Shared<Mutex<MockSessState>>): marrow_core.Backend {
+    fn add_f32(_lhs: [f32], _rhs: [f32], mut _out: [f32]) {}
+    fn rmsnorm_f32(_input: [f32], _weight: [f32], _eps: f32, mut _out: [f32]) {}
+    fn layernorm_f32(_input: [f32], _weight: [f32], _bias: [f32], _eps: f32, mut _out: [f32], mut _mean_out: [f32], mut _rstd_out: [f32]) {}
+    fn softmax_f32(_input: [f32], _rows: u64, _cols: u64, mut _out: [f32]) {}
+    fn gemm_f32(_trans_a: bool, _trans_b: bool, _m: u64, _n: u64, _k: u64, _alpha: f32, _a: [f32], _lda: u64, _b: [f32], _ldb: u64, _beta: f32, mut _c: [f32], _ldc: u64) {}
+    fn sdpa_f32(_q: [f32], _k: [f32], _v: [f32], _heads: u64, _kv_heads: u64, _seq_q: u64, _seq_k: u64, _head_dim: u64, _is_causal: bool, _scale: f32, mut _out: [f32]) {}
+    fn conv2d_f32(_input: [f32], _weight: [f32], _bias: [f32], _cfg_ints: [i64], mut _out: [f32]) {}
+    fn copy_f32(src: [f32], mut dst: [f32]) {
+        for i in 0u64..src.len() { dst[i] = src[i] }
+    }
+    fn binary_f32(_kind: u8, _lhs: [f32], _rhs: [f32], mut _out: [f32]) {}
+    fn channel_f32(_kind: u8, _input: [f32], _channel: [f32], mut _out: [f32], _batch: u64, _channels: u64, _hw: u64) {}
+    fn unary_f32(_kind: u8, _alpha: f32, _beta: f32, _input: [f32], mut _out: [f32]) {}
+    fn batchnorm_f32(_input: [f32], _scale: [f32], _bias: [f32], _mean: [f32], _variance: [f32], _eps: f32, _batch: u64, _channels: u64, _hw: u64, mut _out: [f32]) {}
+    fn im2col_f32(_input: [f32], mut _cols: [f32], _c_in: u64, _h_in: u64, _w_in: u64, _h_out: u64, _w_out: u64, _kh: u64, _kw: u64, _stride_h: i64, _stride_w: i64, _pad_h: i64, _pad_w: i64, _dil_h: i64, _dil_w: i64) {}
+    fn resize_nchw_f32(_input: [f32], mut _out: [f32], _planes: u64, _in_h: u64, _in_w: u64, _out_h: u64, _out_w: u64, _y_lo: [i64], _y_hi: [i64], _y_w: [f32], _x_lo: [i64], _x_hi: [i64], _x_w: [f32]) {}
+    fn dev_alloc(_device: marrow_core.Device, byte_len: u64) -> Result<u64, marrow_core.MarrowError> {
+        Shared.with_mutex(state, |mut st| {
+            let ptr = st.next_ptr
+            let n = if byte_len > 0u64 { byte_len } else { 4u64 }
+            st.next_ptr += n
+            let buf = Vec.with_capacity<u8>(n)
+            for _i in 0u64..n { buf.push(0u8) }
+            st.mem.insert(ptr, move buf)
+            .Ok(ptr)
+        })
+    }
+    fn dev_free(_device: marrow_core.Device, ptr_raw: u64, _byte_len: u64) {
+        Shared.with_mutex(state, |mut st| {
+            let _removed = st.mem.remove(ptr_raw)
+        })
+    }
+    fn dev_transfer(_device: marrow_core.Device, kind: u8, dst_ptr: u64, src_ptr: u64, host_in: [u8], mut host_out: [u8], byte_len: u64) -> Result<(), marrow_core.MarrowError> {
+        Shared.with_mutex(state, |mut st| {
+            if kind == marrow_core.DEV_XFER_H2D {
+                if st.mem.get_view(dst_ptr) is .None {
+                    return .Err(marrow_core.MarrowError.UnsupportedOp { name: "mock session cache missing H2D destination" })
+                }
+                st.h2d_bytes += byte_len
+                st.h2d_calls += 1u64
+                let .Some(dst) = st.mem.remove(dst_ptr) else {
+                    return .Err(marrow_core.MarrowError.UnsupportedOp { name: "mock session cache H2D borrow" })
+                }
+                for i in 0u64..byte_len { dst[i] = host_in[i] }
+                st.mem.insert(dst_ptr, move dst)
+                return .Ok(())
+            }
+            if kind == marrow_core.DEV_XFER_D2H {
+                let .Some(src) = st.mem.get_view(src_ptr) else {
+                    return .Err(marrow_core.MarrowError.UnsupportedOp { name: "mock session cache missing D2H source" })
+                }
+                for i in 0u64..byte_len { host_out[i] = src[i] }
+                return .Ok(())
+            }
+            .Err(marrow_core.MarrowError.UnsupportedOp { name: "mock session cache transfer kind" })
+        })
+    }
+    fn dev_exec(_device: marrow_core.Device, op_id: u16, _dtype: marrow_core.DType, ptrs: [u64], ints: [i64], _floats: [f32]) -> Result<(), marrow_core.MarrowError> {
+        Shared.with_mutex(state, |mut st| {
+            if op_id != marrow_core.DEV_OP_BINARY || ptrs.len() < 3u64 || ints.len() < 2u64 {
+                return .Err(marrow_core.MarrowError.UnsupportedOp { name: "mock session cache device op" })
+            }
+            let numel = ints[1u64].to_u64()
+            let .Some(lhs) = st.mem.get_view(ptrs[0u64]) else {
+                return .Err(marrow_core.MarrowError.UnsupportedOp { name: "mock session cache missing add lhs" })
+            }
+            let .Some(rhs) = st.mem.get_view(ptrs[1u64]) else {
+                return .Err(marrow_core.MarrowError.UnsupportedOp { name: "mock session cache missing add rhs" })
+            }
+            let out_vals = Vec.with_capacity<f32>(numel)
+            for i in 0u64..numel {
+                out_vals.push(mock_sess_load_f32(lhs.view_of(), i) + mock_sess_load_f32(rhs.view_of(), i))
+            }
+            let .Some(dst) = st.mem.remove(ptrs[2u64]) else {
+                return .Err(marrow_core.MarrowError.UnsupportedOp { name: "mock session cache add dst" })
+            }
+            for i in 0u64..numel { mock_sess_store_f32(mut dst.view_of_mut(), i, out_vals[i]) }
+            st.mem.insert(ptrs[2u64], move dst)
+            .Ok(())
+        })
+    }
+    fn dev_sync(_device: marrow_core.Device) -> Result<(), marrow_core.MarrowError> { .Ok(()) }
+}
+
+test "onnx session second forward uploads only inputs" {
+    let state = Shared.new_mutex(MockSessState {
+        next_ptr: 4096u64,
+        h2d_bytes: 0u64,
+        h2d_calls: 0u64,
+        mem: Map.new<u64, Vec<u8>>(),
+    })
+    provide { MockCudaSessionCache(state) } {
+        let inits = Map.new<str, OnnxTensor>()
+        inits.insert("bias", onnx_test_operand("bias", [2u64], [10.0f32, -5.0f32]))
+        let nodes = Vec.new<OnnxNode>()
+        nodes.push(OnnxNode { op_type: "Add", inputs: ["x", "bias"], outputs: ["y"], attrs: Vec.new<OnnxAttr>() })
+        let prog = OnnxProgram {
+            ir_version: 9i64,
+            opset: 18i64,
+            input_names: ["x"],
+            output_names: ["y"],
+            initializers: move inits,
+            i64_initializers: Map.new<str, Vec<i64>>(),
+            nodes: move nodes,
+        }
+        let x0 = onnx_test_operand("x", [2u64], [1.0f32, 2.0f32])
+        let sess = OnnxDeviceSession.prepare(prog, [clone_onnx_tensor(x0)], marrow_core.Device.Cuda { index: 0u8 }) catch { _ => { assert(false); return } }
+        assert(sess.resident_weight_bytes() == 8u64)
+        let first = sess.run(prog, [onnx_test_operand("x", [2u64], [1.0f32, 2.0f32])]) catch { _ => { assert(false); return } }
+        assert(first.len() == 1u64 && first[0u64].data[0u64] == 11.0f32 && first[0u64].data[1u64] == -3.0f32)
+        Shared.with_mutex(state, |mut st| {
+            st.h2d_bytes = 0u64
+            st.h2d_calls = 0u64
+        })
+        let second = sess.run(prog, [onnx_test_operand("x", [2u64], [4.0f32, 7.0f32])]) catch { _ => { assert(false); return } }
+        assert(second.len() == 1u64 && second[0u64].data[0u64] == 14.0f32 && second[0u64].data[1u64] == 2.0f32)
+        let uploaded = Shared.with_mutex(state, |mut st| st.h2d_bytes)
+        let calls = Shared.with_mutex(state, |mut st| st.h2d_calls)
+        assert(uploaded == 8u64)
+        assert(calls == 1u64)
+        sess.close()
+        assert(sess.resident_weight_bytes() == 0u64)
+    }
+    Shared.release_mutex(state)
+}
+
+test "onnx session rejects weights above the memory budget" {
+    provide { marrow_core.Backend.CpuSimd } {
+        let inits = Map.new<str, OnnxTensor>()
+        inits.insert("bias", onnx_test_operand("bias", [2u64], [1.0f32, 2.0f32]))
+        let nodes = Vec.new<OnnxNode>()
+        nodes.push(OnnxNode { op_type: "Add", inputs: ["x", "bias"], outputs: ["y"], attrs: Vec.new<OnnxAttr>() })
+        let prog = OnnxProgram {
+            ir_version: 9i64,
+            opset: 18i64,
+            input_names: ["x"],
+            output_names: ["y"],
+            initializers: move inits,
+            i64_initializers: Map.new<str, Vec<i64>>(),
+            nodes: move nodes,
+        }
+        let rejected = false
+        let sample = onnx_test_operand("x", [2u64], [0.0f32, 0.0f32])
+        let sess = OnnxDeviceSession.prepare_with_budget(prog, [clone_onnx_tensor(sample)], marrow_core.Device.Cpu, 4u64) catch { _ => {
+            rejected = true
+            OnnxDeviceSession.prepare(prog, [clone_onnx_tensor(sample)], marrow_core.Device.Cpu) catch { _ => { assert(false); return } }
+        } }
+        assert(rejected)
+        sess.close()
+    }
+}
