@@ -66,6 +66,48 @@ test "onnx ConvTranspose applies groups independently" {
     }
 }
 
+test "onnx ConvTranspose stride 2 kernel 2 matches a scalar product" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let ih = 3u64
+            let iw = 9u64
+            let c_in = 2u64
+            let c_out = 2u64
+            let xdata = Vec.new<f32>()
+            for i in 0u64..(c_in * ih * iw) { xdata.push((i % 7u64).to_f32() * 0.25f32) }
+            let wdata = Vec.new<f32>()
+            for i in 0u64..(c_in * c_out * 4u64) { wdata.push((i % 5u64).to_f32() * 0.5f32 - 0.5f32) }
+            let x = onnx_test_operand("X", [1u64, c_in, ih, iw], xdata.view_of())
+            let w = onnx_test_operand("W", [c_in, c_out, 2u64, 2u64], wdata.view_of())
+            let attrs = [
+                make_attr_ints("strides", [2i64, 2i64]),
+                make_attr_ints("pads", [0i64, 0i64, 0i64, 0i64]),
+                make_attr_ints("kernel_shape", [2i64, 2i64]),
+            ]
+            let y = run_single_node("ConvTranspose", [x, w], ["Y"], attrs)?
+            let oh = ih * 2u64
+            let ow = iw * 2u64
+            assert(y[0].dims[2] == oh && y[0].dims[3] == ow)
+            for oc in 0u64..c_out {
+                for iy in 0u64..ih {
+                    for ix in 0u64..iw {
+                        for tap in 0u64..4u64 {
+                            let ky = tap / 2u64
+                            let kx = tap % 2u64
+                            let expect = 0.0f32
+                            for ic in 0u64..c_in {
+                                expect = expect + xdata[(ic * ih + iy) * iw + ix] * wdata[(ic * c_out + oc) * 4u64 + tap]
+                            }
+                            let got = y[0].data[(oc * oh + iy * 2u64 + ky) * ow + ix * 2u64 + kx]
+                            assert(convtranspose_close(got, expect))
+                        }
+                    }
+                }
+            }
+        } catch { _ => assert(false) }
+    }
+}
+
 test "onnx ConvTranspose rejects asymmetric pads" {
     provide { marrow_core.Backend.CpuSimd } {
         let x = onnx_test_operand("X", [1u64, 1u64, 2u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])

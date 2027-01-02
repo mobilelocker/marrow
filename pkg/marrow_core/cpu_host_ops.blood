@@ -505,3 +505,79 @@ pub fn cpu_resize_nchw_f32(
         plane += 1u64
     }
 }
+
+/// Stride-2 2x2 transposed convolution with zero pad. Output pixels do not overlap.
+@overflow(wrap)
+pub fn cpu_conv_transpose2d_s2k2_f32(
+    input: [f32],
+    weight: [f32],
+    bias: [f32],
+    mut out: [f32],
+    batch: u64,
+    c_in: u64,
+    ih: u64,
+    iw: u64,
+    c_out: u64,
+) {
+    if batch == 0u64 || c_in == 0u64 || c_out == 0u64 || ih == 0u64 || iw == 0u64 { return () }
+    let oh = ih * 2u64
+    let ow = iw * 2u64
+    let has_bias = bias.len() >= c_out
+    let acc = Vec.with_capacity<f32>(c_out * 32u64)
+    for _z in 0u64..(c_out * 32u64) { acc.push(0.0f32) }
+    for n in 0u64..batch {
+        for iy in 0u64..ih {
+            let ix0 = 0u64
+            while ix0 + 8u64 <= iw {
+                for oc in 0u64..c_out {
+                    let bv = if has_bias { bias[oc] } else { 0.0f32 }
+                    for tap in 0u64..4u64 {
+                        let base = (tap * c_out + oc) * 8u64
+                        for lane in 0u64..8u64 { acc[base + lane] = bv }
+                    }
+                }
+                for ic in 0u64..c_in {
+                    let src = ((n * c_in + ic) * ih + iy) * iw + ix0
+                    let xv = std.simd.f32x8.load_slice(input, src)
+                    for oc in 0u64..c_out {
+                        for tap in 0u64..4u64 {
+                            let wv = weight[((ic * c_out + oc) * 4u64) + tap]
+                            let base = (tap * c_out + oc) * 8u64
+                            let av = std.simd.f32x8.load_slice(acc.view_of(), base)
+                            std.simd.f32x8.store_slice(std.simd.f32x8.fma(xv, std.simd.f32x8.splat(wv), av), mut acc, base)
+                        }
+                    }
+                }
+                for oc in 0u64..c_out {
+                    for tap in 0u64..4u64 {
+                        let ky = tap / 2u64
+                        let kx = tap % 2u64
+                        let dst = ((n * c_out + oc) * oh + iy * 2u64 + ky) * ow + ix0 * 2u64 + kx
+                        let base = (tap * c_out + oc) * 8u64
+                        for lane in 0u64..8u64 {
+                            out[dst + lane * 2u64] = acc[base + lane]
+                        }
+                    }
+                }
+                ix0 += 8u64
+            }
+            while ix0 < iw {
+                for oc in 0u64..c_out {
+                    let bv = if has_bias { bias[oc] } else { 0.0f32 }
+                    for tap in 0u64..4u64 {
+                        let ky = tap / 2u64
+                        let kx = tap % 2u64
+                        let dst = ((n * c_out + oc) * oh + iy * 2u64 + ky) * ow + ix0 * 2u64 + kx
+                        let sum = bv
+                        for ic in 0u64..c_in {
+                            let xv = input[((n * c_in + ic) * ih + iy) * iw + ix0]
+                            sum = sum + xv * weight[((ic * c_out + oc) * 4u64) + tap]
+                        }
+                        out[dst] = sum
+                    }
+                }
+                ix0 += 1u64
+            }
+        }
+    }
+}
