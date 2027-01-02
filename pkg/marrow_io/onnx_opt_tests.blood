@@ -141,3 +141,28 @@ test "onnx Conv reads a resident activation without a host copy" {
         } catch { _ => assert(false) }
     }
 }
+
+test "onnx Transpose reads a resident activation without a host copy" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let nodes = Vec.new<OnnxNode>()
+            nodes.push(onnx_opt_node("Relu", ["x"], "r"))
+            let transpose = onnx_opt_node("Transpose", ["r"], "y")
+            let perm = Vec.new<i64>()
+            perm.push(1i64)
+            perm.push(0i64)
+            transpose.attrs.push(OnnxAttr { name: "perm", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: move perm, has_i: false, has_f: false })
+            nodes.push(move transpose)
+            let prog = OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["y"],
+                initializers: Map.new<str, OnnxTensor>(), i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
+            }
+            let x = onnx_test_operand("x", [2u64, 2u64], [-1.0f32, 2.0f32, 3.0f32, -4.0f32])
+            let outs = run_onnx_f32(prog, [x])?
+            assert(outs.len() == 1u64 && outs[0].data.len() == 4u64)
+            assert(outs[0].dims[0u64] == 2u64 && outs[0].dims[1u64] == 2u64)
+            assert(outs[0].data[0] == 0.0f32 && outs[0].data[1] == 3.0f32)
+            assert(outs[0].data[2] == 2.0f32 && outs[0].data[3] == 0.0f32)
+        } catch { _ => assert(false) }
+    }
+}

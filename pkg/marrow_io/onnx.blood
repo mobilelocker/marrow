@@ -684,6 +684,13 @@ fn onnx_cpu_keeps_context(op: str) -> bool {
         op == "GridSample" || op == "Concat" || op == "Split" || op == "Clip"
 }
 
+/// These ops read the activation from the resident context. A host copy of that
+/// activation is unused. Slice and ReduceMean still copy their small index inputs.
+fn onnx_cpu_reads_resident_activation(op: str) -> bool {
+    op == "Conv" || op == "ConvTranspose" || op == "Softmax" || op == "Sqrt" || op == "Tanh" || op == "Erf" ||
+        op == "Slice" || op == "ReduceMean" || op == "GlobalAveragePool" || op == "Transpose"
+}
+
 fn onnx_binary_f32(op: str, x: f32, y: f32) -> f32 {
     if op == "Add" { x + y }
     else if op == "Sub" { x - y }
@@ -1725,9 +1732,9 @@ fn onnx_eval_node_cpu(
     if onnx_cpu_keeps_context(op.clone()) && onnx_cpu_eval_resident(prog, inputs, mut env, node, out_name.clone(), mut ctx, mut ctx_env, mut resident, keep_host)? {
         return ()
     }
-    // Conv reads resident context tensors directly. Copying those activations
-    // back to host first adds a full tensor round trip on every convolution.
-    if onnx_cpu_keeps_context(op.clone()) && op != "Conv" {
+    // These ops read resident context tensors directly. Copying those activations
+    // back to host first adds a full tensor round trip on every call.
+    if onnx_cpu_keeps_context(op.clone()) && !onnx_cpu_reads_resident_activation(op.clone()) {
         onnx_cpu_sync_inputs(mut ctx, mut env, ctx_env, resident, node)?
     }
     if op == "Gemm" || op == "MatMul" {
