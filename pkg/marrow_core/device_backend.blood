@@ -318,6 +318,15 @@ pub fn Context.to_device_backend(mut ctx: Context, t: Tensor, target: Device) ->
     out
 }
 
+/// Copy a device tensor to host storage. CPU tensors are returned unchanged.
+pub fn Context.to_host(mut ctx: Context, t: Tensor) -> Tensor needs { Backend } fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.device == Device.Cpu {
+        return t
+    }
+    ctx.to_device_backend(t, Device.Cpu)?
+}
+
 /// Fills a contiguous device tensor with a scalar F32 value converted to its dtype.
 fn check_dense_destination(m: TensorMeta) fails { MarrowError } {
     if m.storage_offset != 0i64 || !is_contiguous(m.shape, m.strides, m.rank) {

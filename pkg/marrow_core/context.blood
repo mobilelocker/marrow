@@ -2119,6 +2119,7 @@ pub fn Context.adamw_update_f32(
 }
 
 /// Host readback that can use the active Backend copy kernel.
+/// CPU tensors only. Device tensors must go through `to_f32_vec_host`.
 pub fn Context.to_f32_vec_backend(ctx: Context, t: Tensor) -> Vec<f32> needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let numel = compute_numel(meta.shape, meta.rank)
@@ -2137,6 +2138,19 @@ pub fn Context.to_f32_vec_backend(ctx: Context, t: Tensor) -> Vec<f32> needs { B
         }
     }
     ctx.to_f32_vec(t)?
+}
+
+/// Copy one device tensor to the host, then read its F32 values.
+/// The copy covers this tensor only.
+pub fn Context.to_f32_vec_host(mut ctx: Context, t: Tensor) -> Vec<f32> needs { Backend } fails { MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    if meta.device == Device.Cpu {
+        return ctx.to_f32_vec_backend(t)?
+    }
+    let host = ctx.to_host(t)?
+    let out = ctx.to_f32_vec_backend(host)?
+    ctx.unpin_and_release(host)?
+    out
 }
 
 pub fn Context.to_f32_vec(ctx: Context, t: Tensor) -> Vec<f32> fails { MarrowError } {

@@ -15,6 +15,8 @@ fn Context.end_scope(mut ctx, mark: ScopeMark)
 fn Context.end_scope_backend(mut ctx, mark: ScopeMark) needs { Backend }
 fn Context.zero_grad_backend(mut ctx, t: Tensor) needs { Backend } fails { MarrowError }
 fn Context.to_device_backend(mut ctx, t: Tensor, target: Device) -> Tensor needs { Backend } fails { MarrowError }
+fn Context.to_host(mut ctx, t: Tensor) -> Tensor needs { Backend } fails { MarrowError }
+fn Context.to_f32_vec_host(mut ctx, t: Tensor) -> Vec<f32> needs { Backend } fails { MarrowError }
 fn Context.empty_device_cache(mut ctx, device: Device) -> Result<(), MarrowError> needs { Backend }
 fn Context.write_f32_inplace_backend(mut ctx, t: Tensor, values: [f32]) needs { Backend } fails { MarrowError }
 fn Context.dev_copy_into_inplace(mut ctx, dst: Tensor, src: Tensor) needs { Backend } fails { MarrowError }

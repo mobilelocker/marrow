@@ -28,11 +28,13 @@ These calls in `tableformer_model.blood` have a CUDA branch. With `strict_device
 
 No TableFormer network op copies a GPU tensor to the CPU and runs the CPU kernel.
 
-## Host reads that block CUDA decode
+## Host reads for CUDA decode
 
 `Context.to_f32_vec` reads `CpuF32` storage only. A CUDA tensor raises `DeviceMismatch`.
 
-The decoder calls `to_f32_vec` on the tag logits after every step. The box head calls it on the box tensor and the class tensor. Those reads are required for greedy argmax and for the host matcher. They are not CPU fallbacks of the network ops. The current CUDA load path does not copy those tensors to the CPU first, so a CUDA run fails at the first logit read.
+`Context.to_host` copies one device tensor to the CPU. `Context.to_f32_vec_host` does that copy, then reads the host values. The decoder uses `to_f32_vec_host` on the tag logits after every step. The box head uses it on the box tensor and the class tensor. Those copies cover the small tensors decode needs. Encoder activations stay on the device.
+
+PP-OCR decode reads `OnnxTensor` values after the ONNX session copies each graph output to the host. A caller that still holds a device output can use `to_f32_vec_host`. Heron decode host reads are left to the Heron CUDA decode change.
 
 Token ids are created on the CPU. `maybe_dev` uploads them before `embedding`.
 
