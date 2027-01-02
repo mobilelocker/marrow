@@ -351,7 +351,288 @@ pub fn postprocess(cells_in: [MatchCell], pdfs_in: [PdfTok], matches_in: [CellMa
         }
         if best >= 0i64 { final_matches.push(clone_match(ioc[best.to_u64()])) }
     }
-    (fixed, final_matches)
+    let aligned = align_cells_to_pdf(fixed.view_of(), pdfs.view_of(), final_matches.view_of())
+    recover_orphans(rows, cols, max_id, aligned.view_of(), pdfs.view_of(), final_matches.view_of())
+}
+
+fn pdf_by_id(pdfs: [PdfTok], id: i64) -> Option<PdfTok> {
+    for i in 0u64..pdfs.len() {
+        if pdfs[i].id == id { return .Some(clone_pdf(pdfs[i])) }
+    }
+    .None
+}
+
+fn match_has_pdf(matches: [CellMatch], id: i64) -> bool {
+    for i in 0u64..matches.len() {
+        if matches[i].pdf_id == id { return true }
+    }
+    false
+}
+
+fn align_cells_to_pdf(cells: [MatchCell], pdfs: [PdfTok], matches: [CellMatch]) -> Vec<MatchCell> {
+    let out = Vec.with_capacity<MatchCell>(cells.len())
+    let seen = Vec.with_capacity<i64>(cells.len())
+    for m in 0u64..matches.len() {
+        let cell_id = matches[m].table_cell_id
+        let already = false
+        for s in 0u64..seen.len() { if seen[s] == cell_id { already = true } }
+        if already { continue }
+        seen.push(cell_id)
+        if cell_by_id(cells, cell_id) is .Some(tc) {
+            let l = tc.l
+            let t = tc.t
+            let r = tc.r
+            let b = tc.b
+            let started = false
+            for k in 0u64..matches.len() {
+                if matches[k].table_cell_id == cell_id {
+                    if pdf_by_id(pdfs, matches[k].pdf_id) is .Some(p) {
+                        if !started {
+                            l = p.l
+                            t = p.t
+                            r = p.r
+                            b = p.b
+                            started = true
+                        } else {
+                            if p.l < l { l = p.l }
+                            if p.t < t { t = p.t }
+                            if p.r > r { r = p.r }
+                            if p.b > b { b = p.b }
+                        }
+                    }
+                }
+            }
+            out.push(MatchCell {
+                cell_id: tc.cell_id, row_id: tc.row_id, column_id: tc.column_id,
+                l: l, t: t, r: r, b: b, cell_class: tc.cell_class, label: tc.label.clone(),
+                colspan: tc.colspan, rowspan: tc.rowspan,
+            })
+        }
+    }
+    out
+}
+
+fn band_hit(a0: f32, a1: f32, b0: f32, b1: f32) -> bool {
+    if a0 >= b0 && a0 <= b1 { return true }
+    if a1 >= b0 && a1 <= b1 { return true }
+    if a0 <= b0 && a1 >= b1 { return true }
+    false
+}
+
+fn attach_orphan(cells_in: [MatchCell], matches_in: [CellMatch], pdf: PdfTok, row: i64, col: i64, max_id: i64) -> (Vec<MatchCell>, Vec<CellMatch>, i64) {
+    let cells = Vec.with_capacity<MatchCell>(cells_in.len() + 1u64)
+    let found = -1i64
+    for i in 0u64..cells_in.len() {
+        if cells_in[i].row_id == row && cells_in[i].column_id == col && found < 0i64 {
+            found = i.to_i64()
+        }
+        cells.push(clone_cell(cells_in[i]))
+    }
+    let matches = Vec.with_capacity<CellMatch>(matches_in.len() + 1u64)
+    for i in 0u64..matches_in.len() { matches.push(clone_match(matches_in[i])) }
+    if found >= 0i64 {
+        let c = clone_cell(cells[found.to_u64()])
+        let l = if pdf.l < c.l { pdf.l } else { c.l }
+        let t = if pdf.t < c.t { pdf.t } else { c.t }
+        let r = if pdf.r > c.r { pdf.r } else { c.r }
+        let b = if pdf.b > c.b { pdf.b } else { c.b }
+        cells[found.to_u64()] = MatchCell {
+            cell_id: c.cell_id, row_id: c.row_id, column_id: c.column_id,
+            l: l, t: t, r: r, b: b, cell_class: c.cell_class, label: c.label.clone(),
+            colspan: c.colspan, rowspan: c.rowspan,
+        }
+        matches.push(CellMatch { pdf_id: pdf.id, table_cell_id: c.cell_id, score: 1.0f32 })
+        return (cells, matches, max_id)
+    }
+    let next = max_id + 1i64
+    cells.push(MatchCell {
+        cell_id: next, row_id: row, column_id: col,
+        l: pdf.l, t: pdf.t, r: pdf.r, b: pdf.b, cell_class: 2i64, label: "fcel",
+        colspan: 1i64, rowspan: 1i64,
+    })
+    matches.push(CellMatch { pdf_id: pdf.id, table_cell_id: next, score: 1.0f32 })
+    (cells, matches, next)
+}
+
+fn recover_orphans(rows: i64, cols: i64, max_id_in: i64, cells_in: [MatchCell], pdfs: [PdfTok], matches_in: [CellMatch]) -> (Vec<MatchCell>, Vec<CellMatch>) {
+    let cells = Vec.with_capacity<MatchCell>(cells_in.len() + 4u64)
+    for i in 0u64..cells_in.len() { cells.push(clone_cell(cells_in[i])) }
+    let matches = Vec.with_capacity<CellMatch>(matches_in.len() + 4u64)
+    for i in 0u64..matches_in.len() { matches.push(clone_match(matches_in[i])) }
+    let max_id = max_id_in
+    let row_of = Vec.with_capacity<i64>(pdfs.len())
+    let row_pdf = Vec.with_capacity<i64>(pdfs.len())
+    let row_depth = Vec.with_capacity<i64>(pdfs.len())
+    let row_cy = Vec.with_capacity<f32>(rows.to_u64())
+    let row_ok = Vec.with_capacity<bool>(rows.to_u64())
+    for row in 0i64..rows {
+        let y1 = 0.0f32
+        let y2 = 0.0f32
+        let have = false
+        for i in 0u64..cells.len() {
+            if cells[i].row_id == row && cells[i].rowspan <= 1i64 && cells[i].cell_class > 1i64 {
+                if !have {
+                    y1 = cells[i].t
+                    y2 = cells[i].b
+                    have = true
+                } else {
+                    if cells[i].t < y1 { y1 = cells[i].t }
+                    if cells[i].b > y2 { y2 = cells[i].b }
+                }
+            }
+        }
+        row_ok.push(have)
+        row_cy.push(if have { (y1 + y2) / 2.0f32 } else { 0.0f32 })
+        if !have { continue }
+        for p in 0u64..pdfs.len() {
+            if match_has_pdf(matches.view_of(), pdfs[p].id) { continue }
+            if !band_hit(pdfs[p].t, pdfs[p].b, y1, y2) { continue }
+            let depth = std.f32.round_ties_even(std.f32.abs((y1 + y2) / 2.0f32 - (pdfs[p].t + pdfs[p].b) / 2.0f32)).to_i64()
+            let prev = -1i64
+            for k in 0u64..row_pdf.len() { if row_pdf[k] == pdfs[p].id { prev = k.to_i64() } }
+            if prev < 0i64 {
+                row_pdf.push(pdfs[p].id)
+                row_of.push(row)
+                row_depth.push(depth)
+            } else {
+                if depth < row_depth[prev.to_u64()] {
+                    row_of[prev.to_u64()] = row
+                    row_depth[prev.to_u64()] = depth
+                }
+            }
+        }
+    }
+    let col_of = Vec.with_capacity<i64>(pdfs.len())
+    let col_pdf = Vec.with_capacity<i64>(pdfs.len())
+    let col_depth = Vec.with_capacity<i64>(pdfs.len())
+    let col_cx = Vec.with_capacity<f32>(cols.to_u64())
+    let col_ok = Vec.with_capacity<bool>(cols.to_u64())
+    for col in 0i64..cols {
+        let x1 = 0.0f32
+        let x2 = 0.0f32
+        let have = false
+        for i in 0u64..cells.len() {
+            if cells[i].column_id == col && cells[i].colspan <= 1i64 && cells[i].cell_class > 1i64 {
+                if !have {
+                    x1 = cells[i].l
+                    x2 = cells[i].r
+                    have = true
+                } else {
+                    if cells[i].l < x1 { x1 = cells[i].l }
+                    if cells[i].r > x2 { x2 = cells[i].r }
+                }
+            }
+        }
+        col_ok.push(have)
+        col_cx.push(if have { (x1 + x2) / 2.0f32 } else { 0.0f32 })
+        if !have { continue }
+        for p in 0u64..pdfs.len() {
+            if match_has_pdf(matches.view_of(), pdfs[p].id) { continue }
+            let hit = false
+            if pdfs[p].l >= x1 && pdfs[p].l <= x2 { hit = true }
+            if pdfs[p].r >= x1 && pdfs[p].r <= x2 { hit = true }
+            if pdfs[p].l < x1 && pdfs[p].r > x2 { hit = true }
+            if !hit { continue }
+            let depth = std.f32.round_ties_even(std.f32.abs((x1 + x2) / 2.0f32 - (pdfs[p].l + pdfs[p].r) / 2.0f32)).to_i64()
+            let prev = -1i64
+            for k in 0u64..col_pdf.len() { if col_pdf[k] == pdfs[p].id { prev = k.to_i64() } }
+            if prev < 0i64 {
+                col_pdf.push(pdfs[p].id)
+                col_of.push(col)
+                col_depth.push(depth)
+            } else {
+                if depth < col_depth[prev.to_u64()] {
+                    col_of[prev.to_u64()] = col
+                    col_depth[prev.to_u64()] = depth
+                }
+            }
+        }
+    }
+    let order = Vec.with_capacity<i64>(row_pdf.len())
+    for i in 0u64..row_pdf.len() { order.push(row_pdf[i]) }
+    for i in 1u64..order.len() {
+        let key = order[i]
+        let j = i
+        while j > 0u64 && order[j - 1u64] > key {
+            order[j] = order[j - 1u64]
+            j = j - 1u64
+        }
+        order[j] = key
+    }
+    for oi in 0u64..order.len() {
+        let pdf_id = order[oi]
+        if pdf_by_id(pdfs, pdf_id) is .Some(pdf) {
+            let row = 0i64
+            for k in 0u64..row_pdf.len() { if row_pdf[k] == pdf_id { row = row_of[k] } }
+            let col = 0i64
+            let have_col = false
+            for k in 0u64..col_pdf.len() {
+                if col_pdf[k] == pdf_id {
+                    col = col_of[k]
+                    have_col = true
+                }
+            }
+            if !have_col {
+                let best = -1i64
+                let best_d = 0.0f32
+                let cx = (pdf.l + pdf.r) / 2.0f32
+                for c in 0u64..col_cx.len() {
+                    if col_ok[c] {
+                        let d = std.f32.abs(cx - col_cx[c])
+                        if best < 0i64 || d < best_d {
+                            best = c.to_i64()
+                            best_d = d
+                        }
+                    }
+                }
+                if best < 0i64 { continue }
+                col = best
+            }
+            let attached = attach_orphan(cells.view_of(), matches.view_of(), pdf, row, col, max_id)
+            cells = attached.0
+            matches = attached.1
+            max_id = attached.2
+        }
+    }
+    let col_order = Vec.with_capacity<i64>(col_pdf.len())
+    for i in 0u64..col_pdf.len() { col_order.push(col_pdf[i]) }
+    for i in 1u64..col_order.len() {
+        let key = col_order[i]
+        let j = i
+        while j > 0u64 && col_order[j - 1u64] > key {
+            col_order[j] = col_order[j - 1u64]
+            j = j - 1u64
+        }
+        col_order[j] = key
+    }
+    for oi in 0u64..col_order.len() {
+        let pdf_id = col_order[oi]
+        let in_row = false
+        for k in 0u64..row_pdf.len() { if row_pdf[k] == pdf_id { in_row = true } }
+        if in_row || match_has_pdf(matches.view_of(), pdf_id) { continue }
+        if pdf_by_id(pdfs, pdf_id) is .Some(pdf) {
+            let col = 0i64
+            for k in 0u64..col_pdf.len() { if col_pdf[k] == pdf_id { col = col_of[k] } }
+            let best = -1i64
+            let best_d = 0.0f32
+            let cy = (pdf.t + pdf.b) / 2.0f32
+            for r in 0u64..row_cy.len() {
+                if row_ok[r] {
+                    let d = std.f32.abs(cy - row_cy[r])
+                    if best < 0i64 || d < best_d {
+                        best = r.to_i64()
+                        best_d = d
+                    }
+                }
+            }
+            if best < 0i64 { continue }
+            let attached = attach_orphan(cells.view_of(), matches.view_of(), pdf, best, col, max_id)
+            cells = attached.0
+            matches = attached.1
+            max_id = attached.2
+        }
+    }
+    (cells, matches)
 }
 
 fn min_f(vals: [f32]) -> f32 {
