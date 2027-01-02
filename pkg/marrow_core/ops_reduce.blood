@@ -115,6 +115,48 @@ pub fn Context.mean_dims(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool
     if dev_is_gpu(meta.device) {
         return dev_reduce_dims(mut ctx, a, dims, keepdim, DEV_REDUCE_MEAN)?
     }
+    if meta.rank == 4u8 && keepdim && meta.dtype == DType.F32 && !flags[0] && !flags[1] && flags[2] && flags[3] {
+        let c = ctx.contiguous(a)?
+        let cm = ctx.resolve_meta(c)?
+        let n = cm.shape[0u64]
+        let channels = cm.shape[1u64]
+        let hw = cm.shape[2u64] * cm.shape[3u64]
+        if hw > 0u64 && is_contiguous(cm.shape, cm.strides, cm.rank) {
+            let s_idx = ctx.storage_index(cm.storage_key_raw)?
+            let off = cm.storage_offset.to_u64()
+            let planes = n * channels
+            let (out_data, bucket) = ctx.pop_f32_buf(planes)
+            let storages_view = ctx.storages.values_view()
+            match storages_view[s_idx].buf {
+                StorageBuf.CpuF32 { data } => {
+                    let inv = 1.0f32 / hw.to_f32()
+                    for p in 0u64..planes {
+                        let base = off + p * hw
+                        let acc = 0.0f32
+                        let i = 0u64
+                        let vacc = std.simd.f32x8.splat(0.0f32)
+                        while i + 8u64 <= hw {
+                            vacc = std.simd.f32x8.add(vacc, std.simd.f32x8.load_slice(data, base + i))
+                            i += 8u64
+                        }
+                        acc = vacc.reduce_add()
+                        while i < hw {
+                            acc = acc + data[base + i]
+                            i += 1u64
+                        }
+                        out_data[p] = acc * inv
+                    }
+                }
+                _ => {}
+            }
+            let out_shape4 = zero_shape()
+            out_shape4[0] = n
+            out_shape4[1] = channels
+            out_shape4[2] = 1u64
+            out_shape4[3] = 1u64
+            return ctx.register_f32_tensor(move out_data, bucket, out_shape4, 4u8, false)
+        }
+    }
     let out_numel = compute_numel(out_shape, out_rank)
     let out_strides = contiguous_strides(out_shape, out_rank)
     let src = ctx.to_f32_vec(a)?

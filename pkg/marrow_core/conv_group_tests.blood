@@ -45,6 +45,25 @@ fn fill_seq(n: u64, scale: f32) -> Vec<f32> {
     v
 }
 
+test "NCHW spatial mean matches a scalar plane average" {
+    provide { Backend.CpuSimd } {
+        try {
+            let ctx = Context.default(1u64)
+            let x = fill_seq(1u64 * 3u64 * 5u64 * 7u64, 0.1f32)
+            let xt = ctx.from_f32_slice(x.view_of(), [1u64, 3u64, 5u64, 7u64], false)?
+            let yt = ctx.mean_dims(xt, [2i64, 3i64], true)?
+            let got = ctx.to_f32_vec(yt)?
+            assert(got.len() == 3u64)
+            for c in 0u64..3u64 {
+                let acc = 0.0f32
+                for i in 0u64..35u64 { acc = acc + x[c * 35u64 + i] }
+                let want = acc / 35.0f32
+                assert(std.f32.abs(got[c] - want) < 1.0e-5f32)
+            }
+        } catch { _ => { assert(false) } }
+    }
+}
+
 test "depthwise 3x3 conv matches the scalar kernel within 1e-5" {
     provide { Backend.CpuSimd } {
         try {
