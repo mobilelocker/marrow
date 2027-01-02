@@ -56,22 +56,19 @@ fn onnx_mix(a: f32, b: f32, w: f32) -> f32 {
 // touching the output so invalid graphs cannot silently pick another mode.
 fn onnx_resize(
     env: view Map<str, OnnxTensor>, prog: view OnnxProgram, inputs: [OnnxTensor],
-    node: view OnnxNode, name: str,
+    node: view OnnxNode, name: str, x_dims: [u64], x_data: [f32],
 ) -> OnnxTensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else {
-        fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX Resize missing input" }
-    }
     let mode = onnx_text_attr(node, "mode", "nearest")
     let transform = onnx_text_attr(node, "coordinate_transformation_mode",
         if prog.opset < 11i64 { "asymmetric" } else { "half_pixel" })
     let nearest = onnx_text_attr(node, "nearest_mode",
         if prog.opset < 11i64 { "floor" } else { "round_prefer_floor" })
-    if x.dims.len() != 4u64 || (mode != "nearest" && mode != "linear") ||
+    if x_dims.len() != 4u64 || (mode != "nearest" && mode != "linear") ||
        attr_i(node, "antialias", 0i64) != 0i64 || attr_i(node, "exclude_outside", 0i64) != 0i64 ||
        onnx_text_attr(node, "keep_aspect_ratio_policy", "stretch") != "stretch" {
         fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX Resize requires NCHW nearest or linear interpolation" }
     }
-    onnx_check_size(x.dims.view_of(), x.data.len())?
+    onnx_check_size(x_dims, x_data.len())?
     let sizes = onnx_vector(env, prog, inputs, node, 3u64)?
     let si = if prog.opset < 11i64 { 1u64 } else { 2u64 }
     let scales = Vec.new<f32>()
@@ -89,16 +86,16 @@ fn onnx_resize(
     if scales.is_empty() == sizes.is_empty() || scales.len() + sizes.len() != axes.len() {
         fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Resize expects one scale or size per axis" }
     }
-    let dims = onnx_shape_to_u64(x.dims.view_of())
+    let dims = onnx_shape_to_u64(x_dims)
     let ratios = [1.0f64, 1.0f64, 1.0f64, 1.0f64]
     let seen = [false, false, false, false]
     for j in 0u64..axes.len() {
         let a = onnx_axis(axes[j], 4u64)?
-        if seen[a] || x.dims[a] == 0u64 {
+        if seen[a] || x_dims[a] == 0u64 {
             fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Resize invalid axis" }
         }
         seen[a] = true
-        let src = x.dims[a].to_f64()
+        let src = x_dims[a].to_f64()
         let ratio = if sizes.is_empty() { scales[j].to_f64() } else { sizes[j].to_f64() / src }
         let length = if sizes.is_empty() { std.f64.floor(src * ratio) } else { sizes[j].to_f64() }
         if !(length >= 1.0f64 && length <= 2147483647.0f64) {
@@ -117,8 +114,8 @@ fn onnx_resize(
         }
         total *= dims[i]
     }
-    let ys = onnx_sample_axis(x.dims[2], dims[2], ratios[2], mode, transform, nearest)?
-    let xs = onnx_sample_axis(x.dims[3], dims[3], ratios[3], mode, transform, nearest)?
+    let ys = onnx_sample_axis(x_dims[2], dims[2], ratios[2], mode, transform, nearest)?
+    let xs = onnx_sample_axis(x_dims[3], dims[3], ratios[3], mode, transform, nearest)?
     let data = Vec.filled<f32>(total, 0.0f32)
     let y_lo = Vec.with_capacity<i64>(ys.len())
     let y_hi = Vec.with_capacity<i64>(ys.len())
@@ -137,7 +134,7 @@ fn onnx_resize(
         x_w.push(xs[j].weight)
     }
     marrow_core.Backend.resize_nchw_f32(
-        x.data.view_of(), mut data.view_of_mut(), dims[0] * dims[1], x.dims[2], x.dims[3], dims[2], dims[3],
+        x_data, mut data.view_of_mut(), dims[0] * dims[1], x_dims[2], x_dims[3], dims[2], dims[3],
         y_lo.view_of(), y_hi.view_of(), y_w.view_of(), x_lo.view_of(), x_hi.view_of(), x_w.view_of(),
     )
     OnnxTensor { name: name.clone(), dims: move dims, data: move data }

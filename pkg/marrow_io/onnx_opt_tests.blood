@@ -142,6 +142,96 @@ test "onnx Conv reads a resident activation without a host copy" {
     }
 }
 
+test "onnx Resize reads a resident activation without a host copy" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let inits = Map.new<str, OnnxTensor>()
+            inits.insert("scales", onnx_test_operand("scales", [4u64], [1.0f32, 1.0f32, 2.0f32, 2.0f32]))
+            let nodes = Vec.new<OnnxNode>()
+            nodes.push(onnx_opt_node("Relu", ["x"], "r"))
+            let resize = onnx_opt_node("Resize", ["r", "", "scales"], "y")
+            resize.attrs.push(OnnxAttr { name: "mode", s_val: "nearest", i_val: 0i64, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: false, has_f: false })
+            resize.attrs.push(OnnxAttr { name: "coordinate_transformation_mode", s_val: "asymmetric", i_val: 0i64, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: false, has_f: false })
+            resize.attrs.push(OnnxAttr { name: "nearest_mode", s_val: "floor", i_val: 0i64, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: false, has_f: false })
+            nodes.push(move resize)
+            let prog = OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["y"],
+                initializers: inits, i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
+            }
+            let x = onnx_test_operand("x", [1u64, 1u64, 1u64, 2u64], [-1.0f32, 2.0f32])
+            let outs = run_onnx_f32(prog, [x])?
+            assert(outs.len() == 1u64 && outs[0].data.len() == 8u64)
+            assert(outs[0].dims[2u64] == 2u64 && outs[0].dims[3u64] == 4u64)
+            assert(outs[0].data[0] == 0.0f32 && outs[0].data[1] == 0.0f32)
+            assert(outs[0].data[2] == 2.0f32 && outs[0].data[3] == 2.0f32)
+            assert(outs[0].data[4] == 0.0f32 && outs[0].data[7] == 2.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx AveragePool and MaxPool read a resident activation without a host copy" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let avg_nodes = Vec.new<OnnxNode>()
+            avg_nodes.push(onnx_opt_node("Relu", ["x"], "r"))
+            let avg = onnx_opt_node("AveragePool", ["r"], "y")
+            let kernel = Vec.new<i64>()
+            kernel.push(2i64)
+            kernel.push(2i64)
+            avg.attrs.push(OnnxAttr { name: "kernel_shape", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: move kernel, has_i: false, has_f: false })
+            avg_nodes.push(move avg)
+            let avg_prog = OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["y"],
+                initializers: Map.new<str, OnnxTensor>(), i64_initializers: Map.new<str, Vec<i64>>(), nodes: move avg_nodes,
+            }
+            let x = onnx_test_operand("x", [1u64, 1u64, 2u64, 2u64], [-1.0f32, 2.0f32, 3.0f32, -4.0f32])
+            let avg_out = run_onnx_f32(avg_prog, [clone_onnx_tensor(x)])?
+            assert(avg_out.len() == 1u64 && avg_out[0].data.len() == 1u64)
+            assert(avg_out[0].data[0] == 1.25f32)
+            let max_nodes = Vec.new<OnnxNode>()
+            max_nodes.push(onnx_opt_node("Relu", ["x"], "r"))
+            let pool = onnx_opt_node("MaxPool", ["r"], "y")
+            let max_kernel = Vec.new<i64>()
+            max_kernel.push(2i64)
+            max_kernel.push(2i64)
+            pool.attrs.push(OnnxAttr { name: "kernel_shape", s_val: "", i_val: 0i64, f_val: 0.0f32, ints: move max_kernel, has_i: false, has_f: false })
+            max_nodes.push(move pool)
+            let max_prog = OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["y"],
+                initializers: Map.new<str, OnnxTensor>(), i64_initializers: Map.new<str, Vec<i64>>(), nodes: move max_nodes,
+            }
+            let max_out = run_onnx_f32(max_prog, [x])?
+            assert(max_out.len() == 1u64 && max_out[0].data.len() == 1u64)
+            assert(max_out[0].data[0] == 3.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx Concat and Split read a resident activation without a host copy" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let nodes = Vec.new<OnnxNode>()
+            nodes.push(onnx_opt_node("Relu", ["x"], "r"))
+            let concat = onnx_opt_node("Concat", ["r", "r"], "c")
+            concat.attrs.push(OnnxAttr { name: "axis", s_val: "", i_val: 1i64, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: true, has_f: false })
+            nodes.push(move concat)
+            let split = onnx_opt_node("Split", ["c"], "a")
+            split.outputs.push("b")
+            split.attrs.push(OnnxAttr { name: "axis", s_val: "", i_val: 1i64, f_val: 0.0f32, ints: Vec.new<i64>(), has_i: true, has_f: false })
+            nodes.push(move split)
+            let prog = OnnxProgram {
+                ir_version: 8i64, opset: 17i64, input_names: ["x"], output_names: ["a", "b"],
+                initializers: Map.new<str, OnnxTensor>(), i64_initializers: Map.new<str, Vec<i64>>(), nodes: move nodes,
+            }
+            let x = onnx_test_operand("x", [1u64, 1u64, 1u64, 2u64], [-1.0f32, 2.0f32])
+            let outs = run_onnx_f32(prog, [x])?
+            assert(outs.len() == 2u64 && outs[0].data.len() == 2u64 && outs[1].data.len() == 2u64)
+            assert(outs[0].data[0] == 0.0f32 && outs[0].data[1] == 2.0f32)
+            assert(outs[1].data[0] == 0.0f32 && outs[1].data[1] == 2.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
 test "onnx Transpose reads a resident activation without a host copy" {
     provide { marrow_core.Backend.CpuSimd } {
         try {
