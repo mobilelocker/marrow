@@ -114,6 +114,9 @@ pub layer Cuda: marrow_core.Backend needs { CudaSys } {
     fn resize_nchw_f32(input: [f32], mut out: [f32], planes: u64, in_h: u64, in_w: u64, out_h: u64, out_w: u64, y_lo: [i64], y_hi: [i64], y_w: [f32], x_lo: [i64], x_hi: [i64], x_w: [f32]) {
         provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.resize_nchw_f32(input, mut out, planes, in_h, in_w, out_h, out_w, y_lo, y_hi, y_w, x_lo, x_hi, x_w) }
     }
+    fn pool2d_f32(input: [f32], mut out: [f32], is_max: bool, batch: u64, channels: u64, in_h: u64, in_w: u64, out_h: u64, out_w: u64, kh: u64, kw: u64, stride_h: i64, stride_w: i64, pad_top: i64, pad_left: i64, pad_bottom: i64, pad_right: i64, dil_h: i64, dil_w: i64, count_include_pad: bool) {
+        provide { marrow_core.Backend.CpuSimd } { marrow_core.Backend.pool2d_f32(input, mut out, is_max, batch, channels, in_h, in_w, out_h, out_w, kh, kw, stride_h, stride_w, pad_top, pad_left, pad_bottom, pad_right, dil_h, dil_w, count_include_pad) }
+    }
     fn dev_alloc(device: marrow_core.Device, _byte_len: u64) -> Result<u64, marrow_core.MarrowError> {
         .Err(marrow_core.MarrowError.UnsupportedOp { name: "use CudaDevice layer for dev_alloc (${std.text.show(device)})" })
     }

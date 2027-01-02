@@ -1128,36 +1128,12 @@ fn onnx_eval_node_ext(
         let wi = x_dims[3]
         let ho = h.extent
         let wo = w.extent
-        let out_d = Vec.with_capacity<f32>(b * ch * ho * wo)
-        let is_max = op == "MaxPool"
-        for bi in 0u64..b {
-            for ci in 0u64..ch {
-                for oh in 0u64..ho {
-                    for ow in 0u64..wo {
-                        let acc: f32 = if is_max { -3.4028235e38f32 } else { 0.0f32 }
-                        let cnt: u64 = 0u64
-                        for dy in 0u64..h.kernel {
-                            for dx in 0u64..w.kernel {
-                                let ih = oh.to_i64() * h.stride - h.before + dy.to_i64() * h.dilation
-                                let iw = ow.to_i64() * w.stride - w.before + dx.to_i64() * w.dilation
-                                if ih >= 0i64 && ih < hi.to_i64() && iw >= 0i64 && iw < wi.to_i64() {
-                                    let idx = ((bi * ch + ci) * hi + ih.to_u64()) * wi + iw.to_u64()
-                                    let val = x_data[idx]
-                                    if is_max { if val > acc { acc = val } }
-                                    else {
-                                        acc += val
-                                        cnt += 1u64
-                                    }
-                                } else if include && ih < hi.to_i64() + h.after && iw < wi.to_i64() + w.after {
-                                    cnt += 1u64
-                                }
-                            }
-                        }
-                        out_d.push(if is_max { acc } else if cnt > 0u64 { acc / cnt.to_f32() } else { 0.0f32 })
-                    }
-                }
-            }
-        }
+        let out_d = Vec.filled<f32>(b * ch * ho * wo, 0.0f32)
+        marrow_core.Backend.pool2d_f32(
+            x_data.view_of(), mut out_d.view_of_mut(), op == "MaxPool",
+            b, ch, hi, wi, ho, wo, h.kernel, w.kernel, h.stride, w.stride,
+            h.before, w.before, h.after, w.after, h.dilation, w.dilation, include,
+        )
         let dims = Vec.new<u64>(); dims.push(b); dims.push(ch); dims.push(ho); dims.push(wo)
         let y = ctx.from_f32_slice(out_d.view_of(), dims.view_of(), false)?
         onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?

@@ -506,6 +506,50 @@ pub fn cpu_resize_nchw_f32(
     }
 }
 
+/// ONNX MaxPool or AveragePool over planes `[plane0, plane1)`.
+/// AveragePool keeps the same f32 accumulation order as the scalar graph loop.
+@overflow(wrap)
+pub fn cpu_pool2d_f32(
+    input: [f32], mut out: [f32], is_max: bool,
+    in_h: u64, in_w: u64, out_h: u64, out_w: u64,
+    kh: u64, kw: u64, stride_h: i64, stride_w: i64,
+    pad_top: i64, pad_left: i64, pad_bottom: i64, pad_right: i64,
+    dil_h: i64, dil_w: i64, count_include_pad: bool,
+    plane0: u64, plane1: u64,
+) {
+    let hw_in = in_h * in_w
+    let hw_out = out_h * out_w
+    let plane = plane0
+    while plane < plane1 {
+        let in_base = plane * hw_in
+        let out_base = (plane - plane0) * hw_out
+        for oh in 0u64..out_h {
+            for ow in 0u64..out_w {
+                let acc: f32 = if is_max { -3.4028235e38f32 } else { 0.0f32 }
+                let cnt: u64 = 0u64
+                for dy in 0u64..kh {
+                    for dx in 0u64..kw {
+                        let ih = oh.to_i64() * stride_h - pad_top + dy.to_i64() * dil_h
+                        let iw = ow.to_i64() * stride_w - pad_left + dx.to_i64() * dil_w
+                        if ih >= 0i64 && ih < in_h.to_i64() && iw >= 0i64 && iw < in_w.to_i64() {
+                            let val = input[in_base + ih.to_u64() * in_w + iw.to_u64()]
+                            if is_max { if val > acc { acc = val } }
+                            else {
+                                acc += val
+                                cnt += 1u64
+                            }
+                        } else if count_include_pad && ih < in_h.to_i64() + pad_bottom && iw < in_w.to_i64() + pad_right {
+                            cnt += 1u64
+                        }
+                    }
+                }
+                out[out_base + oh * out_w + ow] = if is_max { acc } else if cnt > 0u64 { acc / cnt.to_f32() } else { 0.0f32 }
+            }
+        }
+        plane += 1u64
+    }
+}
+
 /// Stride-2 2x2 transposed convolution with zero pad. Output pixels do not overlap.
 @overflow(wrap)
 pub fn cpu_conv_transpose2d_s2k2_f32(
