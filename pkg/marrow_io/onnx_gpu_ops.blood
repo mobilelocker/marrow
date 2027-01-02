@@ -29,10 +29,11 @@ pub fn onnx_gpu_resize_kind(mode: str, transform: str, nearest: str) -> i64 {
     -1i64
 }
 
-/// AveragePool can use the CUDA pool kernel when dilation is 1, pads are
-/// symmetric, ceil mode is off, and padded cells are excluded from the count.
+/// AveragePool stays on device for ONNX ceil mode, pad counts, dilation, and asymmetric pads.
 pub fn onnx_gpu_avgpool_ok(h: OnnxWindow, w: OnnxWindow, ceil_mode: bool, count_include_pad: bool) -> bool {
-    h.dilation == 1i64 && w.dilation == 1i64 && h.before == h.after && w.before == w.after && !ceil_mode && !count_include_pad
+    let _ceil = ceil_mode
+    let _include = count_include_pad
+    h.dilation >= 1i64 && w.dilation >= 1i64 && h.before >= 0i64 && h.after >= 0i64 && w.before >= 0i64 && w.after >= 0i64 && h.stride >= 1i64 && w.stride >= 1i64
 }
 
 pub fn onnx_gpu_conv_transpose_ok(pads: [i64]) -> bool {
@@ -88,8 +89,13 @@ fn onnx_gpu_avg_pool(
     x: marrow_core.Tensor,
     h: OnnxWindow,
     w: OnnxWindow,
+    count_include_pad: bool,
 ) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
-    ctx.avg_pool2d(x, h.kernel, w.kernel, h.stride.to_u64(), w.stride.to_u64(), h.before.to_u64(), w.before.to_u64())?
+    ctx.avg_pool2d_onnx(
+        x, h.kernel, w.kernel, h.stride.to_u64(), w.stride.to_u64(),
+        h.before, w.before, h.after, w.after, h.dilation, w.dilation,
+        h.extent, w.extent, count_include_pad,
+    )?
 }
 
 fn onnx_gpu_resize(

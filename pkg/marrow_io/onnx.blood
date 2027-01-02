@@ -2396,7 +2396,7 @@ pub fn run_onnx_device(
                 let (h, w) = onnx_spatial_dims(node, x_dims.view_of(), .None)?
                 if onnx_gpu_avgpool_ok(h, w, attr_i(node, "ceil_mode", 0i64) == 1i64, attr_i(node, "count_include_pad", 0i64) == 1i64) {
                     let tx = onnx_ensure_dev(mut ctx, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), target)?
-                    let ty = onnx_gpu_avg_pool(mut ctx, tx, h, w)?
+                    let ty = onnx_gpu_avg_pool(mut ctx, tx, h, w, attr_i(node, "count_include_pad", 0i64) == 1i64)?
                     dev_env.insert(out_name.clone(), ty)
                     on_dev.insert(out_name.clone(), true)
                     handled = true

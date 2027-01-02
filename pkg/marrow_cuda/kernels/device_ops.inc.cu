@@ -837,7 +837,8 @@ __global__ void d_sum_nhw_init_f32(const float* dy, float* db, uint64_t batch, u
 __global__ void d_pool2d_fwd_f32(
     const float* x, float* y, int64_t* idx_out,
     int32_t kind, uint64_t batch, uint64_t ch, uint64_t hi, uint64_t wi, uint64_t ho, uint64_t wo,
-    uint64_t kh, uint64_t kw, int64_t sh, int64_t sw, int64_t ph, int64_t pw
+    uint64_t kh, uint64_t kw, int64_t sh, int64_t sw, int64_t ph, int64_t pw,
+    int64_t ph_after, int64_t pw_after, int64_t dh, int64_t dw, int32_t count_include_pad
 ) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t total = batch * ch * ho * wo;
@@ -869,10 +870,10 @@ __global__ void d_pool2d_fwd_f32(
         float best = -3.4028235e38f;
         int64_t best_i = 0;
         for (uint64_t ky = 0; ky < kh; ++ky) {
-            int64_t ih = (int64_t)oh * sh - ph + (int64_t)ky;
+            int64_t ih = (int64_t)oh * sh - ph + (int64_t)ky * dh;
             if (ih < 0 || ih >= (int64_t)hi) continue;
             for (uint64_t kx = 0; kx < kw; ++kx) {
-                int64_t iw = (int64_t)ow * sw - pw + (int64_t)kx;
+                int64_t iw = (int64_t)ow * sw - pw + (int64_t)kx * dw;
                 if (iw < 0 || iw >= (int64_t)wi) continue;
                 int64_t pos = (int64_t)((uint64_t)ih * wi + (uint64_t)iw);
                 float v = x[base + (uint64_t)pos];
@@ -885,13 +886,15 @@ __global__ void d_pool2d_fwd_f32(
         float s = 0.0f;
         uint64_t cnt = 0u;
         for (uint64_t ky = 0; ky < kh; ++ky) {
-            int64_t ih = (int64_t)oh * sh - ph + (int64_t)ky;
-            if (ih < 0 || ih >= (int64_t)hi) continue;
+            int64_t ih = (int64_t)oh * sh - ph + (int64_t)ky * dh;
             for (uint64_t kx = 0; kx < kw; ++kx) {
-                int64_t iw = (int64_t)ow * sw - pw + (int64_t)kx;
-                if (iw < 0 || iw >= (int64_t)wi) continue;
-                s += x[base + (uint64_t)ih * wi + (uint64_t)iw];
-                cnt += 1u;
+                int64_t iw = (int64_t)ow * sw - pw + (int64_t)kx * dw;
+                if (ih >= 0 && ih < (int64_t)hi && iw >= 0 && iw < (int64_t)wi) {
+                    s += x[base + (uint64_t)ih * wi + (uint64_t)iw];
+                    cnt += 1u;
+                } else if (count_include_pad && ih < (int64_t)hi + ph_after && iw < (int64_t)wi + pw_after) {
+                    cnt += 1u;
+                }
             }
         }
         y[i] = (cnt > 0u) ? (s / (float)cnt) : 0.0f;

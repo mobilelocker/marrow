@@ -1043,13 +1043,21 @@ pub fn Context.dev_conv_tr2d_bwd(mut ctx: Context, dy: Tensor, x: Tensor, w: Ten
 }
 
 pub fn Context.dev_pool2d_fwd(mut ctx: Context, x: Tensor, kind: i64, ho: u64, wo: u64, kh: u64, kw: u64, sh: i64, sw: i64, ph: i64, pw: i64) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
+    ctx.dev_pool2d_fwd_ex(x, kind, ho, wo, kh, kw, sh, sw, ph, pw, ph, pw, 1i64, 1i64, false)?
+}
+
+pub fn Context.dev_pool2d_fwd_ex(
+    mut ctx: Context, x: Tensor, kind: i64, ho: u64, wo: u64, kh: u64, kw: u64,
+    sh: i64, sw: i64, ph: i64, pw: i64, ph_after: i64, pw_after: i64, dh: i64, dw: i64, count_include_pad: bool,
+) -> (Tensor, Tensor) needs { Backend } fails { MarrowError } {
     let (xptr, dev, xm) = ctx.dev_ptr_contig(x)?
     let out_shape = [xm.shape[0u64], xm.shape[1u64], ho, wo, 0u64, 0u64, 0u64, 0u64]
     let out = ctx.alloc_device_tensor(out_shape, 4u8, xm.dtype, dev, false)?
     let idx = ctx.alloc_device_tensor(out_shape, 4u8, DType.I64, dev, false)?
     let (optr, _od, _om) = ctx.dev_tensor_ptr(out)?
     let (iptr, _id, _im) = ctx.dev_tensor_ptr(idx)?
-    let ints = [kind, xm.shape[0u64].to_i64(), xm.shape[1u64].to_i64(), xm.shape[2u64].to_i64(), xm.shape[3u64].to_i64(), ho.to_i64(), wo.to_i64(), kh.to_i64(), kw.to_i64(), sh, sw, ph, pw]
+    let include = if count_include_pad { 1i64 } else { 0i64 }
+    let ints = [kind, xm.shape[0u64].to_i64(), xm.shape[1u64].to_i64(), xm.shape[2u64].to_i64(), xm.shape[3u64].to_i64(), ho.to_i64(), wo.to_i64(), kh.to_i64(), kw.to_i64(), sh, sw, ph, pw, ph_after, pw_after, dh, dw, include]
     match Backend.dev_exec(dev, DEV_OP_POOL2D_FWD, xm.dtype, [xptr, optr, iptr], ints, []) {
         .Ok(_) => {}
         .Err(err) => fail err
