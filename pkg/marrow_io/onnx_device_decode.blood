@@ -38,6 +38,9 @@ fn onnx_dev_indices(
         if meta.dtype == marrow_core.DType.I64 {
             return td
         }
+        if marrow_core.dev_is_gpu(meta.device) {
+            return ctx.dev_cast_dtype(td, marrow_core.DType.I64)?
+        }
         let vals_f = ctx.to_f32_vec_host(td)?
         let vals = Vec.with_capacity<i64>(vals_f.len())
         for i in 0u64..vals_f.len() { vals.push(vals_f[i].to_i64()) }

@@ -407,7 +407,72 @@ pub fn heron_run_page(
     HeronPageResult { detections: move detections, clusters: move clusters, layout_score: layout_score }
 }
 
+fn heron_decode_outputs(
+    outs: [marrow_io.OnnxTensor],
+    width: u64,
+    height: u64,
+    score_threshold: f32,
+) -> HeronPageResult fails { marrow_core.MarrowError } {
+    let .Some(labels) = heron_find_output(outs, "labels") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing labels" } }
+    let .Some(boxes) = heron_find_output(outs, "boxes") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing boxes" } }
+    let .Some(scores) = heron_find_output(outs, "scores") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing scores" } }
+    let detections = heron_decode(labels, boxes, scores, width, height, score_threshold)?
+    let clusters = heron_postprocess(detections.view_of(), width, height)
+    let layout_score = 0.0f32
+    if !clusters.is_empty() {
+        let sum = 0.0f32
+        for i in 0u64..clusters.len() { sum += clusters[i].score }
+        layout_score = sum / clusters.len().to_f32()
+    }
+    HeronPageResult { detections: move detections, clusters: move clusters, layout_score: layout_score }
+}
+
+fn heron_sample_inputs() -> (marrow_io.OnnxTensor, marrow_io.OnnxTensor) {
+    let images = Vec.with_capacity<f32>(3u64 * HERON_SIZE * HERON_SIZE)
+    for _i in 0u64..(3u64 * HERON_SIZE * HERON_SIZE) { images.push(0.0f32) }
+    (
+        marrow_io.OnnxTensor { name: "images", dims: [1u64, 3u64, HERON_SIZE, HERON_SIZE], data: move images },
+        marrow_io.OnnxTensor { name: "orig_target_sizes", dims: [1u64, 2u64], data: [HERON_SIZE.to_f32(), HERON_SIZE.to_f32()] },
+    )
+}
+
+/// Upload Heron weights once and keep them on device until `close`.
+pub fn heron_prepare_device(
+    prog: view marrow_io.OnnxProgram,
+    target: marrow_core.Device,
+) -> marrow_io.OnnxDeviceSession needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    heron_prepare_device_with_budget(prog, target, 0u64)?
+}
+
+/// Same as `heron_prepare_device`, and reject the session when weights exceed `memory_budget_bytes`.
+/// A budget of 0 means no cap. marrow has no `BLOODLING_GPU_MEMORY_MB` reader in this package.
+pub fn heron_prepare_device_with_budget(
+    prog: view marrow_io.OnnxProgram,
+    target: marrow_core.Device,
+    memory_budget_bytes: u64,
+) -> marrow_io.OnnxDeviceSession needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let (images, sizes) = heron_sample_inputs()
+    marrow_io.OnnxDeviceSession.prepare_with_budget(prog, [images, sizes], target, memory_budget_bytes)?
+}
+
+/// Run one page on a prepared Heron session. The second and later pages upload only the inputs.
+pub fn heron_run_page_session(
+    mut sess: marrow_io.OnnxDeviceSession,
+    prog: view marrow_io.OnnxProgram,
+    rgb: [u8],
+    width: u64,
+    height: u64,
+    dpi: f32,
+    score_threshold: f32,
+) -> HeronPageResult needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let _dpi = dpi
+    let (images, sizes) = heron_preprocess(rgb, width, height)?
+    let outs = sess.run(prog, [images, sizes])?
+    heron_decode_outputs(outs.view_of(), width, height, score_threshold)?
+}
+
 /// GPU-resident Heron page run. Activations stay on device except for the final decode tensors.
+/// This one-shot path uploads weights for the call. Serving should keep a session from `heron_prepare_device`.
 pub fn heron_run_page_device(
     prog: view marrow_io.OnnxProgram,
     rgb: [u8],
@@ -423,16 +488,5 @@ pub fn heron_run_page_device(
     let _dpi = dpi
     let (images, sizes) = heron_preprocess(rgb, width, height)?
     let outs = marrow_io.run_onnx_device(prog, [images, sizes], target)?
-    let .Some(labels) = heron_find_output(outs.view_of(), "labels") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing labels" } }
-    let .Some(boxes) = heron_find_output(outs.view_of(), "boxes") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing boxes" } }
-    let .Some(scores) = heron_find_output(outs.view_of(), "scores") else { fail marrow_core.MarrowError.InvalidArchive { detail: "Heron missing scores" } }
-    let detections = heron_decode(labels, boxes, scores, width, height, score_threshold)?
-    let clusters = heron_postprocess(detections.view_of(), width, height)
-    let layout_score = 0.0f32
-    if !clusters.is_empty() {
-        let sum = 0.0f32
-        for i in 0u64..clusters.len() { sum += clusters[i].score }
-        layout_score = sum / clusters.len().to_f32()
-    }
-    HeronPageResult { detections: move detections, clusters: move clusters, layout_score: layout_score }
+    heron_decode_outputs(outs.view_of(), width, height, score_threshold)?
 }

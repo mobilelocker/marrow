@@ -666,6 +666,10 @@ pub layer Backend.CpuSimd: Backend {
         let c_out_per_g = c_out / groups
         let has_bias = bias.len() >= c_out
         let hw_out = h_out * w_out
+        if groups == 1u64 && kh == 3u64 && kw == 3u64 && stride_h == 1i64 && stride_w == 1i64 && dil_h == 1i64 && dil_w == 1i64 {
+            cpu_conv3x3_f32(input, weight, bias, mut out, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, 0u64, n * c_out)
+            return ()
+        }
         if groups == c_in && c_in == c_out && c_in_per_g == 1u64 {
             for b in 0u64..n {
                 for ch in 0u64..c_in {

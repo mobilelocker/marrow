@@ -31,7 +31,7 @@ The graph needs these operators that marrow did not previously run: `GridSample`
 
 1. Decode the page to packed RGB. Width and height are pixels. Pass DPI through for the serve contract. Heron itself does not use DPI.
 2. Load `model.onnx` with `marrow_io.load_onnx_bytes`.
-3. Call `marrow_vision.heron_run_page` on CPU, or `heron_run_page_device` with `Device.Cuda` when a GPU backend is present.
+3. Call `marrow_vision.heron_run_page` on CPU. For CUDA serving, call `heron_prepare_device` once, then `heron_run_page_session` for each page, then `OnnxDeviceSession.close`. `heron_run_page_device` is the one-shot path and uploads weights for that call.
 4. Read `HeronPageResult.detections` for score-thresholded boxes and `HeronPageResult.clusters` for docling-style clusters.
 
 CLI form:
@@ -106,11 +106,25 @@ Rules implemented here:
 
 ## GPU notes
 
-`heron_run_page_device` sends the ONNX graph through `run_onnx_device`. `GridSample` has a CUDA kernel and a CPU kernel. This development VM has no GPU, so CUDA numerics and residency are unverified. Integer label decode must stay on the integer path. The session already keeps int64 metadata on the host when both operands are host tensors.
+`heron_prepare_device` builds an `OnnxDeviceSession`, uploads every initializer once, and keeps those device copies until `close`. Later pages upload only `images` and `orig_target_sizes`. The same session cache covers PP-OCR detection, classification, and recognition graphs. TableFormer already pins its weights when the model moves to the device. `heron_prepare_device_with_budget` rejects a weight set larger than the caller budget. marrow does not read `BLOODLING_GPU_MEMORY_MB`. Pass the byte cap from the serve process.
 
-`ReduceMax`, `ReduceSum`, `TopK`, `MaxPool`, `AveragePool`, `Expand`, `Tile`, `Gather`, `GatherElements`, `Equal`, `Not`, `Mod`, `And` and integer `Cast` now have device routes. `AveragePool` accepts ONNX `ceil_mode`, `count_include_pad`, dilation, and asymmetric pads. `Shape` stays on the host by design. Small index tensors can still cross to the host to become int64 gather indices. This VM has no GPU, so those device routes are compile-checked and CPU-tested only.
+`GridSample` has a CUDA kernel and a CPU kernel. This development VM has no GPU, so CUDA numerics and residency are unverified. Integer label decode must stay on the integer path. The session already keeps int64 metadata on the host when both operands are host tensors.
 
-One 640 by 640 Heron forward still moves these host bytes. Images upload 4915200 bytes. `orig_target_sizes` uploads 8 bytes. Initializers upload 168572800 bytes. `GatherElements` downloads f32 indices and uploads int64 indices: 4800 plus 9600, 307200 plus 614400, and 4800 plus 9600. Outputs download 1200, 4800, and 1200 bytes for labels, boxes, and scores. `Shape` reads dimensions only.
+`ReduceMax`, `ReduceSum`, `TopK`, `MaxPool`, `AveragePool`, `Expand`, `Tile`, `Gather`, `GatherElements`, `Equal`, `Not`, `Mod`, `And` and integer `Cast` have device routes. `AveragePool` accepts ONNX `ceil_mode`, `count_include_pad`, dilation, and asymmetric pads. `Shape` stays on the host by design. Device `GatherElements` indices that arrive as float32 are cast to int64 on device. This VM has no GPU, so those device routes are compile-checked and CPU-tested only. The mock CUDA test checks that the second session forward uploads only the input bytes.
+
+One 640 by 640 Heron forward moves these host bytes.
+
+| Transfer | Forward 1 | Forward 2 and later |
+| --- | --- | --- |
+| `images` upload | 4915200 | 4915200 |
+| `orig_target_sizes` upload | 8 | 8 |
+| Initializers upload | 168572800 | 0 |
+| `GatherElements` index cast | 0 host bytes | 0 host bytes |
+| `labels` download | 1200 | 1200 |
+| `boxes` download | 4800 | 4800 |
+| `scores` download | 1200 | 1200 |
+
+`Shape` reads dimensions only. The previous host index hop for `repeat`, `repeat_2`, and `repeat_4` is gone because the float32 index tensors stay on device and the int64 cast runs there.
 
 ## bloodling-serve handoff
 

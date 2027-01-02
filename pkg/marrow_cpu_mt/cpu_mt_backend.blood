@@ -707,6 +707,23 @@ pub fn conv2d_f32_mt(input: [f32], weight: [f32], bias: [f32], cfg_ints: [i64], 
     let w_out = ((w_in.to_i64() + 2i64 * pad_w - dil_w * (kw.to_i64() - 1i64) - 1i64) / stride_w + 1i64).to_u64()
     let has_bias = bias.len() >= c_out
 
+    if groups == 1u64 && kh == 3u64 && kw == 3u64 && stride_h == 1i64 && stride_w == 1i64 && dil_h == 1i64 && dil_w == 1i64 {
+        let planes = n * c_out
+        let hw_out = h_out * w_out
+        let workers = std.tasks.Tasks.width()
+        if workers <= 1u64 || planes <= 1u64 || hw_out == 0u64 {
+            marrow_core.cpu_conv3x3_f32(input, weight, bias, mut out, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, 0u64, planes)
+            return ()
+        }
+        let chunk = if planes < workers { 1u64 } else { (planes + workers - 1u64) / workers }
+        std.tasks.par_for_chunks_mut(mut out, chunk * hw_out, |ci: u64, mut dst: [f32]| {
+            let p0 = ci * chunk
+            let p1 = p0 + dst.len() / hw_out
+            marrow_core.cpu_conv3x3_f32(input, weight, bias, mut dst, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, p0, p1)
+        })
+        return ()
+    }
+
     if groups == c_in && c_in == c_out {
         let total_planes = n * c_in
         let pids = Vec.with_capacity<u64>(total_planes)

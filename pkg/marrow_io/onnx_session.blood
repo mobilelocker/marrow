@@ -1,5 +1,5 @@
 /// Persistent GPU-resident ONNX session (`caps: []`, zero `unsafe`).
-/// Pre-uploads weights and static constants once, evaluates shape metadata without GPU syncs,
+/// Uploads every initializer once, keeps those device copies until `close`, evaluates shape metadata without GPU syncs,
 /// keeps embedding `Gather`, `MaxPool`, `ReduceSum`, and F32 `Cast` on device, and supports
 /// in-place input updates for CUDA Graph capture and replay.
 namespace marrow_io
@@ -16,6 +16,8 @@ pub struct OnnxDeviceSession {
     dev_i64_inits: Map<str, marrow_core.Tensor>
     static_env: Map<str, OnnxTensor>
     pinned_handles: Vec<marrow_core.Tensor>
+    memory_budget_bytes: u64
+    resident_weight_bytes: u64
 }
 
 fn onnx_sess_f32_to_raw(vals: [f32]) -> Vec<u8> {
@@ -226,6 +228,86 @@ fn onnx_sess_ensure_dev(
         return dt
     }
     fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing tensor ${name}" }
+}
+
+fn onnx_sess_seed_node_inputs(
+    mut sess: OnnxDeviceSession,
+    prog: view OnnxProgram,
+    inputs: [OnnxTensor],
+    env: view Map<str, OnnxTensor>,
+    mut dev_env: Map<str, marrow_core.Tensor>,
+    mut on_dev: Map<str, bool>,
+    node: view OnnxNode,
+    allow_pin_const: bool,
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    for ii in 0u64..node.inputs.len() {
+        let name = node.inputs[ii].clone()
+        if name.is_empty() { continue }
+        if on_dev.lookup(name.clone()) is .Some(true) { continue }
+        if sess.dev_i64_inits.lookup(name.clone()) is .Some(ti) {
+            dev_env.insert(name.clone(), ti)
+            on_dev.insert(name.clone(), true)
+            continue
+        }
+        let known = sess.dev_inits.lookup(name.clone()).is_some()
+            || onnx_sess_find_input_idx(sess, name.clone()) >= 0i64
+            || prog.initializers.get_view_str(name.clone()).is_some()
+            || sess.static_env.get_view_str(name.clone()).is_some()
+            || env.get_view_str(name.clone()).is_some()
+        if known {
+            let _seeded = onnx_sess_ensure_dev(mut sess, prog, inputs, env, mut dev_env, mut on_dev, name, allow_pin_const)?
+        }
+    }
+}
+
+fn onnx_sess_weight_bytes(prog: view OnnxProgram) -> u64 {
+    let total = 0u64
+    let keys = prog.initializers.keys_view()
+    for key in keys {
+        if prog.initializers.get_view_str(key.clone()) is .Some(t) {
+            total += t.data.len() * 4u64
+        }
+    }
+    let ikeys = prog.i64_initializers.keys_view()
+    for key in ikeys {
+        if prog.i64_initializers.lookup(key.clone()) is .Some(iv) {
+            total += iv.len() * 8u64
+        }
+    }
+    total
+}
+
+fn onnx_sess_upload_initializers(
+    mut sess: OnnxDeviceSession,
+    prog: view OnnxProgram,
+) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let keys = prog.initializers.keys_view()
+    for key in keys {
+        if sess.dev_inits.lookup(key.clone()).is_none() {
+            if prog.initializers.get_view_str(key.clone()) is .Some(a) {
+                let dt = onnx_sess_pin_f32(mut sess, a.data.view_of(), a.dims.view_of())?
+                sess.dev_inits.insert(key.clone(), dt)
+                sess.resident_weight_bytes += a.data.len() * 4u64
+            }
+        }
+    }
+    let ikeys = prog.i64_initializers.keys_view()
+    for key in ikeys {
+        if sess.dev_i64_inits.lookup(key.clone()).is_none() {
+            if prog.i64_initializers.lookup(key.clone()) is .Some(iv) {
+                let dims = if prog.initializers.get_view_str(key.clone()) is .Some(src) {
+                    onnx_shape_to_u64(src.dims.view_of())
+                } else {
+                    let one = Vec.new<u64>()
+                    one.push(iv.len())
+                    one
+                }
+                let di = onnx_sess_pin_i64(mut sess, iv.view_of(), dims.view_of())?
+                sess.dev_i64_inits.insert(key.clone(), di)
+                sess.resident_weight_bytes += iv.len() * 8u64
+            }
+        }
+    }
 }
 
 fn onnx_sess_eval_cpu_node(
@@ -611,6 +693,12 @@ fn onnx_sess_run_graph(
                 }
             }
             if !handled_gpu {
+                onnx_sess_seed_node_inputs(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node, allow_pin_const)?
+                if onnx_gpu_decode_node(mut sess.ctx, prog, inputs, mut env, mut dev_env, mut on_dev, node, sess.target)? {
+                    handled_gpu = true
+                }
+            }
+            if !handled_gpu {
                 used_cpu = true
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, in0)?
                 onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, in1)?
@@ -913,6 +1001,23 @@ fn onnx_sess_run_graph(
                 onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
                 on_dev.insert(out_name, false)
             }
+        } else if op == "ReduceMax" || op == "TopK" || op == "Expand" || op == "Tile" || op == "GatherElements" || op == "Equal" || op == "Not" || op == "Mod" || op == "And" {
+            onnx_sess_seed_node_inputs(mut sess, prog, inputs, env, mut dev_env, mut on_dev, node, allow_pin_const)?
+            if onnx_gpu_decode_node(mut sess.ctx, prog, inputs, mut env, mut dev_env, mut on_dev, node, sess.target)? {
+            } else {
+                used_cpu = true
+                for ii in 0u64..node.inputs.len() {
+                    let key = node.inputs[ii].clone()
+                    if key.is_empty() { continue }
+                    if onnx_sess_lookup_cpu(env, sess.static_env, prog, inputs, key.clone()).is_none() {
+                        onnx_sync_to_cpu(mut sess.ctx, mut env, dev_env, on_dev, key)?
+                    }
+                }
+                onnx_sess_eval_cpu_node(prog, inputs, sess.static_env, mut env, node, mut sess.ctx, mut cpu_env, mut cpu_resident)?
+                for oi in 0u64..node.outputs.len() {
+                    if !node.outputs[oi].is_empty() { on_dev.insert(node.outputs[oi].clone(), false) }
+                }
+            }
         } else if onnx_gpu_decode_node(mut sess.ctx, prog, inputs, mut env, mut dev_env, mut on_dev, node, sess.target)? {
         } else {
             used_cpu = true
@@ -949,11 +1054,17 @@ fn onnx_sess_run_graph(
 }
 
 /// Prepare a persistent device ONNX session: pre-uploads weights, constants, and `Gather` indices once.
-pub fn OnnxDeviceSession.prepare(
+/// `memory_budget_bytes` of 0 means no cap. A positive cap rejects a weight set that does not fit.
+pub fn OnnxDeviceSession.prepare_with_budget(
     prog: view OnnxProgram,
     sample_inputs: [OnnxTensor],
     target: marrow_core.Device,
+    memory_budget_bytes: u64,
 ) -> OnnxDeviceSession needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let weight_bytes = onnx_sess_weight_bytes(prog)
+    if memory_budget_bytes > 0u64 && weight_bytes > memory_budget_bytes {
+        fail marrow_core.MarrowError.UnsupportedOp { name: "ONNX session weights exceed the device memory budget" }
+    }
     let ctx = marrow_core.Context.default(0u64)
     let input_names = Vec.with_capacity<str>(sample_inputs.len())
     let input_dims = Vec.with_capacity<Vec<u64>>(sample_inputs.len())
@@ -981,6 +1092,8 @@ pub fn OnnxDeviceSession.prepare(
         dev_i64_inits: Map.new<str, marrow_core.Tensor>(),
         static_env: Map.new<str, OnnxTensor>(),
         pinned_handles: Vec.new<marrow_core.Tensor>(),
+        memory_budget_bytes: memory_budget_bytes,
+        resident_weight_bytes: 0u64,
     }
     for i in 0u64..sample_inputs.len() {
         let inp = sample_inputs[i]
@@ -996,27 +1109,28 @@ pub fn OnnxDeviceSession.prepare(
             sess.dev_input_i64.push(.None)
         }
     }
-    // Pre-upload any i64 initializers referenced by Gather(axis=0).
-    for ni in 0u64..prog.nodes.len() {
-        let node = prog.nodes[ni]
-        if node.op_type == "Gather" && node.inputs.len() >= 2u64 && attr_i(node, "axis", 0i64) == 0i64 {
-            let in1 = node.inputs[1u64].clone()
-            if sess.dev_i64_inits.lookup(in1.clone()).is_none() && onnx_sess_find_input_idx(sess, in1.clone()) < 0i64 {
-                if prog.i64_initializers.lookup(in1.clone()) is .Some(iv) {
-                    let idims = [iv.len()]
-                    let di = onnx_sess_pin_i64(mut sess, iv.view_of(), idims)?
-                    sess.dev_i64_inits.insert(in1, di)
-                }
-            }
-        }
-    }
-    // Dry pass: pre-evaluates Constant nodes and pins all consumed float weights/constants on device once.
+    onnx_sess_upload_initializers(mut sess, prog)?
+    // Dry pass: pre-evaluates Constant nodes and pins any remaining static constants once.
     let mark = sess.ctx.begin_scope()
     let (_outs, all_gpu) = onnx_sess_run_graph(mut sess, prog, sample_inputs, true)?
     sess.all_gpu_static = all_gpu
     sess.ctx.end_scope_backend(mark)
     sess.ctx.drain_external_frees_backend()
     sess
+}
+
+/// Prepare a persistent device ONNX session with no memory cap.
+pub fn OnnxDeviceSession.prepare(
+    prog: view OnnxProgram,
+    sample_inputs: [OnnxTensor],
+    target: marrow_core.Device,
+) -> OnnxDeviceSession needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    OnnxDeviceSession.prepare_with_budget(prog, sample_inputs, target, 0u64)?
+}
+
+/// Bytes of float initializers kept on device for the session lifetime.
+pub fn OnnxDeviceSession.resident_weight_bytes(sess: view OnnxDeviceSession) -> u64 {
+    sess.resident_weight_bytes
 }
 
 /// Update persistent device input buffers in-place (preserving device pointers for CUDA Graph replay).
@@ -1066,6 +1180,29 @@ pub fn OnnxDeviceSession.update_inputs(
     true
 }
 
+/// Upload inputs, run one forward, and copy outputs to the host.
+/// Weights stay on device. Only the input tensors are uploaded.
+pub fn OnnxDeviceSession.run(
+    mut sess: OnnxDeviceSession,
+    prog: view OnnxProgram,
+    inputs: [OnnxTensor],
+) -> Vec<OnnxTensor> needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    if !sess.update_inputs(inputs)? {
+        fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX session input shape changed" }
+    }
+    let mark = sess.ctx.begin_scope()
+    let pair = sess.run_dev_only(prog, inputs) catch { err => {
+        sess.ctx.end_scope_backend(mark)
+        fail err
+    } }
+    let outs = sess.read_outputs(prog, pair.0.view_of()) catch { err => {
+        sess.ctx.end_scope_backend(mark)
+        fail err
+    } }
+    sess.ctx.end_scope_backend(mark)
+    outs
+}
+
 /// Execute one GPU pass using pre-uploaded weights and current device input buffers (zero H2D/D2H).
 pub fn OnnxDeviceSession.run_dev_only(
     mut sess: OnnxDeviceSession,
@@ -1096,5 +1233,8 @@ pub fn OnnxDeviceSession.close(mut sess: OnnxDeviceSession) needs { marrow_core.
         let _ = sess.ctx.unpin_and_release(sess.pinned_handles[i]) catch { _ => {} }
     }
     sess.pinned_handles.clear()
+    sess.dev_inits = Map.new<str, marrow_core.Tensor>()
+    sess.dev_i64_inits = Map.new<str, marrow_core.Tensor>()
+    sess.resident_weight_bytes = 0u64
     sess.ctx.drain_external_frees_backend()
 }
