@@ -19,6 +19,34 @@ test "CUDA memory info and driver version skip without a GPU" {
     }
 }
 
+test "CUDA AveragePool ceil_mode and count_include_pad match CPU and skip without a GPU" {
+    provide { CudaSys, Cuda } {
+        let major: i32 = 0i32
+        let minor: i32 = 0i32
+        let vram: i32 = 0i32
+        if CudaSys.device_info(mut major, mut minor, mut vram) != 0i32 {
+            return
+        }
+        provide { marrow_core.Backend.Cuda } {
+            let ctx = marrow_core.Context.default(0u64)
+            try {
+                let cpu = ctx.from_f32_slice([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32], [1u64, 1u64, 3u64, 3u64], false)?
+                let gpu = ctx.to_device_backend(cpu, marrow_core.Device.Cuda { index: 0u8 })?
+                let host = ctx.to_f32_vec(ctx.avg_pool2d_onnx(cpu, 2u64, 2u64, 2u64, 2u64, 0i64, 0i64, 0i64, 0i64, 1i64, 1i64, 2u64, 2u64, false)?)?
+                let dev = ctx.to_f32_vec(ctx.to_device_backend(ctx.avg_pool2d_onnx(gpu, 2u64, 2u64, 2u64, 2u64, 0i64, 0i64, 0i64, 0i64, 1i64, 1i64, 2u64, 2u64, false)?, marrow_core.Device.Cpu)?)?
+                for i in 0u64..host.len() { assert(std.f32.abs(host[i] - dev[i]) <= 1.0e-4f32) }
+                let one = ctx.from_f32_slice([4.0f32], [1u64, 1u64, 1u64, 1u64], false)?
+                let one_gpu = ctx.to_device_backend(one, marrow_core.Device.Cuda { index: 0u8 })?
+                let host_pad = ctx.to_f32_vec(ctx.avg_pool2d_onnx(one, 2u64, 2u64, 1u64, 1u64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 2u64, 2u64, true)?)?
+                let dev_pad = ctx.to_f32_vec(ctx.to_device_backend(ctx.avg_pool2d_onnx(one_gpu, 2u64, 2u64, 1u64, 1u64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 2u64, 2u64, true)?, marrow_core.Device.Cpu)?)?
+                for i in 0u64..host_pad.len() { assert(std.f32.abs(host_pad[i] - dev_pad[i]) <= 1.0e-4f32) }
+            } catch {
+                _ => { assert(false) }
+            }
+        }
+    }
+}
+
 test "CUDA floor and amax match CPU and skip without a GPU" {
     provide { CudaSys, Cuda } {
         let major: i32 = 0i32

@@ -79,12 +79,12 @@ fn onnx_cpu_eval_resident(
             onnx_flatten_dims(in_dims.view_of(), attr_i(node, "axis", 1i64))?
         } else if op == "Reshape" {
             if node.inputs.len() < 2u64 { return false }
-            onnx_cpu_sync_name(ctx, mut env, ctx_env, resident, node.inputs[1u64].clone())?
+            onnx_cpu_sync_name(mut ctx, mut env, ctx_env, resident, node.inputs[1u64].clone())?
             let shape = onnx_vector(env, prog, inputs, node, 1u64)?
             onnx_reshape_dims(in_dims.view_of(), numel, shape.view_of(), attr_i(node, "allowzero", 0i64) != 0i64)?
         } else {
             let supplied = node.inputs.len() > 1u64 && !node.inputs[1u64].is_empty()
-            if supplied { onnx_cpu_sync_name(ctx, mut env, ctx_env, resident, node.inputs[1u64].clone())? }
+            if supplied { onnx_cpu_sync_name(mut ctx, mut env, ctx_env, resident, node.inputs[1u64].clone())? }
             let axes = if supplied { onnx_vector(env, prog, inputs, node, 1u64)? } else { attr_ints(node, "axes") }
             if op == "Unsqueeze" && !supplied && axes.is_empty() {
                 fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX Unsqueeze needs axes" }
@@ -128,7 +128,7 @@ fn onnx_cpu_eval_resident(
         let axis = onnx_axis(attr_i(node, "axis", 0i64), dims.len())?
         let sizes = Vec.new<u64>()
         if node.inputs.len() >= 2u64 && !node.inputs[1u64].is_empty() {
-            onnx_cpu_sync_name(ctx, mut env, ctx_env, resident, node.inputs[1u64].clone())?
+            onnx_cpu_sync_name(mut ctx, mut env, ctx_env, resident, node.inputs[1u64].clone())?
             if onnx_lookup_i64(env, prog, inputs, node.inputs[1u64])? is .Some(st) {
                 for i in 0u64..st.len() {
                     if st[i] < 0i64 { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Split negative size" } }

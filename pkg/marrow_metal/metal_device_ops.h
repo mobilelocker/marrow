@@ -1659,7 +1659,7 @@ static NSString *const kMarrowDevOpsMsl = @
 "    for (ulong n = 0; n < p.b; ++n) { ulong bs = (n * p.co + ulong(c)) * hw; for (ulong k = 0; k < hw; ++k) s += d_load_f(dy, bs + k, p.dt); }\n"
 "    db[c] = s;\n"
 "}\n"
-"struct PoolP { int kind, dt, ac, has_idx; ulong b, ch, hi, wi, ho, wo, kh, kw; long sh, sw, ph, pw; };\n"
+"struct PoolP { int kind, dt, ac, has_idx; ulong b, ch, hi, wi, ho, wo, kh, kw; long sh, sw, ph, pw, ph_after, pw_after, dh, dw; int count_include_pad; };\n"
 "kernel void md_pool2d_fwd(device const void* x [[buffer(0)]], device void* y [[buffer(1)]], device long* idx [[buffer(2)]], constant PoolP& p [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
 "    if (ulong(i) >= p.b*p.ch*p.ho*p.wo) return;\n"
 "    ulong ow=ulong(i)%p.wo; ulong t=ulong(i)/p.wo; ulong oh=t%p.ho; t/=p.ho; ulong c=t%p.ch; ulong n=t/p.ch; ulong bs=(n*p.ch+c)*p.hi*p.wi;\n"
@@ -1670,15 +1670,16 @@ static NSString *const kMarrowDevOpsMsl = @
 "    }\n"
 "    if (p.kind==0) {\n"
 "        float best=-3.4028235e38f; long bi=0;\n"
-"        for (ulong ky=0; ky<p.kh; ++ky) { long ih=long(oh)*p.sh-p.ph+long(ky); if (ih<0||ih>=long(p.hi)) continue;\n"
-"            for (ulong kx=0; kx<p.kw; ++kx) { long iw=long(ow)*p.sw-p.pw+long(kx); if (iw<0||iw>=long(p.wi)) continue;\n"
+"        for (ulong ky=0; ky<p.kh; ++ky) { long ih=long(oh)*p.sh-p.ph+long(ky)*p.dh; if (ih<0||ih>=long(p.hi)) continue;\n"
+"            for (ulong kx=0; kx<p.kw; ++kx) { long iw=long(ow)*p.sw-p.pw+long(kx)*p.dw; if (iw<0||iw>=long(p.wi)) continue;\n"
 "                long pos=long(ulong(ih)*p.wi+ulong(iw)); float v=d_load_f(x,bs+ulong(pos),p.dt); if (v>best) { best=v; bi=pos; } } }\n"
 "        d_store_f(y, ulong(i), best, p.dt); if (p.has_idx) idx[i] = bi;\n"
 "    } else {\n"
 "        float s=0; ulong cnt=0;\n"
-"        for (ulong ky=0; ky<p.kh; ++ky) { long ih=long(oh)*p.sh-p.ph+long(ky); if (ih<0||ih>=long(p.hi)) continue;\n"
-"            for (ulong kx=0; kx<p.kw; ++kx) { long iw=long(ow)*p.sw-p.pw+long(kx); if (iw<0||iw>=long(p.wi)) continue;\n"
-"                s+=d_load_f(x,bs+ulong(ih)*p.wi+ulong(iw),p.dt); cnt++; } }\n"
+"        for (ulong ky=0; ky<p.kh; ++ky) { long ih=long(oh)*p.sh-p.ph+long(ky)*p.dh;\n"
+"            for (ulong kx=0; kx<p.kw; ++kx) { long iw=long(ow)*p.sw-p.pw+long(kx)*p.dw;\n"
+"                if (ih>=0 && ih<long(p.hi) && iw>=0 && iw<long(p.wi)) { s+=d_load_f(x,bs+ulong(ih)*p.wi+ulong(iw),p.dt); cnt++; }\n"
+"                else if (p.count_include_pad && ih<long(p.hi)+p.ph_after && iw<long(p.wi)+p.pw_after) { cnt++; } } }\n"
 "        d_store_f(y, ulong(i), cnt?s/float(cnt):0.0f, p.dt);\n"
 "    }\n"
 "}\n"
@@ -2860,7 +2861,7 @@ static MDevSdpaP mdev_sdpa_params(const int64_t* ints, uint64_t n, int32_t dtype
     return p;
 }
 typedef struct { uint64_t b, ci, hi, wi, co, ho, wo, kh, kw, groups; int64_t sh, sw, ph, pw, dh, dw; int32_t has_b, need_dx, need_dw, need_db, dt; } MDevConvP;
-typedef struct { int32_t kind, dt, ac, pad; uint64_t b, ch, hi, wi, ho, wo, kh, kw; int64_t sh, sw, ph, pw; } MDevPoolP;
+typedef struct { int32_t kind, dt, ac, pad; uint64_t b, ch, hi, wi, ho, wo, kh, kw; int64_t sh, sw, ph, pw, ph_after, pw_after, dh, dw; int32_t count_include_pad; } MDevPoolP;
 typedef struct { uint64_t outer, d0, d1, off, inner; int64_t start, step; int32_t mode, dt; } MDevCopySliceP;
 typedef struct { uint64_t n; int32_t dt, f0, f1; float a, b, c, d, e, f, g; } MDevOptP;
 
@@ -3981,7 +3982,7 @@ int32_t marrow_metal_dev_exec(
             }
             case 34: { /* POOL2D_FWD */
                 id<MTLComputeCommandEncoder> e = mt_enc();
-                MDevPoolP p = { (int32_t)ints[0], dtype_code, 0, ptrs[2] ? 1 : 0, (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5], (uint64_t)ints[6], (uint64_t)ints[7], (uint64_t)ints[8], ints[9], ints[10], ints[11], ints[12] };
+                MDevPoolP p = { (int32_t)ints[0], dtype_code, 0, ptrs[2] ? 1 : 0, (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5], (uint64_t)ints[6], (uint64_t)ints[7], (uint64_t)ints[8], ints[9], ints[10], ints[11], ints[12], n_ints > 13 ? ints[13] : ints[11], n_ints > 14 ? ints[14] : ints[12], n_ints > 15 ? ints[15] : 1, n_ints > 16 ? ints[16] : 1, n_ints > 17 ? (int32_t)ints[17] : 0 };
                 [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
                 [e setBuffer:mdev_buf_or_zero(ptrs[2]) offset:0 atIndex:2];
@@ -3995,7 +3996,7 @@ int32_t marrow_metal_dev_exec(
                 size_t odx = mdev_scratch_alloc(xn * 4u);
                 id<MTLComputeCommandEncoder> e = mt_enc();
                 mdev_zero_f32(e, sc_buf, odx, xn);
-                MDevPoolP p = { (int32_t)ints[0], dtype_code, 0, 0, (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5], (uint64_t)ints[6], (uint64_t)ints[7], (uint64_t)ints[8], ints[9], ints[10], ints[11], ints[12] };
+                MDevPoolP p = { (int32_t)ints[0], dtype_code, 0, 0, (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5], (uint64_t)ints[6], (uint64_t)ints[7], (uint64_t)ints[8], ints[9], ints[10], ints[11], ints[12], ints[11], ints[12], 1, 1, 0 };
                 [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
                 [e setBuffer:mdev_buf_or_zero(ptrs[1]) offset:0 atIndex:1];
                 [e setBuffer:sc_buf offset:odx atIndex:2];
@@ -4006,7 +4007,7 @@ int32_t marrow_metal_dev_exec(
             }
             case 36: { /* UPSAMPLE2D_FWD */
                 id<MTLComputeCommandEncoder> e = mt_enc();
-                MDevPoolP p = { (int32_t)ints[0], dtype_code, (int32_t)ints[7], 0, (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5], (uint64_t)ints[6], 0, 0, 0, 0, 0, 0 };
+                MDevPoolP p = { (int32_t)ints[0], dtype_code, (int32_t)ints[7], 0, (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5], (uint64_t)ints[6], 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0 };
                 [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
                 [e setBuffer:mt_buf(ptrs[1]) offset:0 atIndex:1];
                 [e setBytes:&p length:sizeof(p) atIndex:2];
@@ -4019,7 +4020,7 @@ int32_t marrow_metal_dev_exec(
                 size_t odx = mdev_scratch_alloc(xn * 4u);
                 id<MTLComputeCommandEncoder> e = mt_enc();
                 mdev_zero_f32(e, sc_buf, odx, xn);
-                MDevPoolP p = { (int32_t)ints[0], dtype_code, (int32_t)ints[7], 0, (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5], (uint64_t)ints[6], 0, 0, 0, 0, 0, 0 };
+                MDevPoolP p = { (int32_t)ints[0], dtype_code, (int32_t)ints[7], 0, (uint64_t)ints[1], (uint64_t)ints[2], (uint64_t)ints[3], (uint64_t)ints[4], (uint64_t)ints[5], (uint64_t)ints[6], 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0 };
                 [e setBuffer:mt_buf(ptrs[0]) offset:0 atIndex:0];
                 [e setBuffer:sc_buf offset:odx atIndex:1];
                 [e setBytes:&p length:sizeof(p) atIndex:2];

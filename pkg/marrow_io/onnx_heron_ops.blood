@@ -176,7 +176,7 @@ fn onnx_eval_heron_cpu(
         let pad = onnx_grid_padding_mode(onnx_text_or(node, "padding_mode", "zeros"))?
         let mode = onnx_grid_interp_mode(onnx_text_or(node, "mode", "bilinear"))?
         let ty = ctx.grid_sampler_2d_ex(tx, tg, align, pad, mode)?
-        env.insert(out_name.clone(), onnx_tensor_from_ctx(ctx, out_name.clone(), ty)?)
+        env.insert(out_name.clone(), onnx_tensor_from_ctx(mut ctx, out_name.clone(), ty)?)
         return true
     }
     false

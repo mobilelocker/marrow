@@ -108,7 +108,9 @@ Rules implemented here:
 
 `heron_run_page_device` sends the ONNX graph through `run_onnx_device`. `GridSample` has a CUDA kernel and a CPU kernel. This development VM has no GPU, so CUDA numerics and residency are unverified. Integer label decode must stay on the integer path. The session already keeps int64 metadata on the host when both operands are host tensors.
 
-`ReduceMax`, `ReduceSum`, `TopK`, `MaxPool`, `Expand`, `Tile`, `Gather`, `GatherElements`, `Equal`, `Not`, `Mod`, `And` and integer `Cast` now have device routes. `Shape` stays on the host by design. Small index tensors can still cross to the host to become int64 gather indices. Heron `AveragePool` still falls back because those nodes use `ceil_mode` and `count_include_pad`. This VM has no GPU, so those device routes are compile-checked and CPU-tested only.
+`ReduceMax`, `ReduceSum`, `TopK`, `MaxPool`, `AveragePool`, `Expand`, `Tile`, `Gather`, `GatherElements`, `Equal`, `Not`, `Mod`, `And` and integer `Cast` now have device routes. `AveragePool` accepts ONNX `ceil_mode`, `count_include_pad`, dilation, and asymmetric pads. `Shape` stays on the host by design. Small index tensors can still cross to the host to become int64 gather indices. This VM has no GPU, so those device routes are compile-checked and CPU-tested only.
+
+One 640 by 640 Heron forward still moves these host bytes. Images upload 4915200 bytes. `orig_target_sizes` uploads 8 bytes. Initializers upload 168572800 bytes. `GatherElements` downloads f32 indices and uploads int64 indices: 4800 plus 9600, 307200 plus 614400, and 4800 plus 9600. Outputs download 1200, 4800, and 1200 bytes for labels, boxes, and scores. `Shape` reads dimensions only.
 
 ## bloodling-serve handoff
 

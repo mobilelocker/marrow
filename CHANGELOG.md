@@ -4,6 +4,9 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+- Run ONNX `AveragePool` on device with `ceil_mode`, `count_include_pad`, dilation, and asymmetric pads.
+- Copy Heron CUDA outputs with `to_host` and `to_f32_vec_host` before decode reads scores, boxes, and labels.
+
 - Keep Heron CPU activations in the ONNX `Context` across `Relu`, `Add`, `Mul`, `MatMul`, `Reshape`, `GridSample`, `Concat`, `Split` and `LayerNormalization`. NCHW channel broadcasts use the backend channel kernel.
 - Run Heron decode ops `ReduceMax`, `TopK`, `Expand`, `Tile`, `Gather`, `GatherElements`, `Equal`, `Not`, `Mod`, `And` and integer `Cast` on the CUDA device path.
 - Copy device tensors to the host before decode reads. `Context.to_host` and `Context.to_f32_vec_host` copy only the tensor being read, so TableFormer logits and boxes can be decoded after a CUDA forward. PP-OCR decode keeps using the ONNX output copy.

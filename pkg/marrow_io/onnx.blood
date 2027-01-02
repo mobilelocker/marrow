@@ -560,12 +560,12 @@ fn onnx_shape_to_u64(dims: [u64]) -> Vec<u64> {
     out
 }
 
-fn onnx_tensor_from_ctx(ctx: view marrow_core.Context, name: str, t: marrow_core.Tensor) -> OnnxTensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+fn onnx_tensor_from_ctx(mut ctx: marrow_core.Context, name: str, t: marrow_core.Tensor) -> OnnxTensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let meta = ctx.resolve_meta(t)?
     let rk = meta.rank.to_u64()
     let dims = Vec.with_capacity<u64>(rk)
     for ax in 0u64..rk { dims.push(meta.shape[ax]) }
-    let data = ctx.to_f32_vec_backend(t)?
+    let data = ctx.to_f32_vec_host(t)?
     OnnxTensor { name: name.clone(), dims: move dims, data: move data }
 }
 
@@ -574,7 +574,7 @@ fn onnx_cpu_resident(resident: view Map<str, bool>, name: str) -> bool {
 }
 
 fn onnx_cpu_sync_name(
-    ctx: view marrow_core.Context,
+    mut ctx: marrow_core.Context,
     mut env: Map<str, OnnxTensor>,
     ctx_env: view Map<str, marrow_core.Tensor>,
     resident: view Map<str, bool>,
@@ -583,18 +583,18 @@ fn onnx_cpu_sync_name(
     if name.is_empty() || env.get_view_str(name.clone()).is_some() { return () }
     if !onnx_cpu_resident(resident, name.clone()) { return () }
     let t = ctx_env.get(name.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing cached tensor ${name}" } }
-    env.insert(name.clone(), onnx_tensor_from_ctx(ctx, name, t)?)
+    env.insert(name.clone(), onnx_tensor_from_ctx(mut ctx, name, t)?)
 }
 
 fn onnx_cpu_sync_inputs(
-    ctx: view marrow_core.Context,
+    mut ctx: marrow_core.Context,
     mut env: Map<str, OnnxTensor>,
     ctx_env: view Map<str, marrow_core.Tensor>,
     resident: view Map<str, bool>,
     node: view OnnxNode,
 ) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     for ii in 0u64..node.inputs.len() {
-        onnx_cpu_sync_name(ctx, mut env, ctx_env, resident, node.inputs[ii].clone())?
+        onnx_cpu_sync_name(mut ctx, mut env, ctx_env, resident, node.inputs[ii].clone())?
     }
 }
 
@@ -639,7 +639,7 @@ fn onnx_cpu_publish(
     ctx_env.insert(name.clone(), t)
     resident.insert(name.clone(), true)
     if keep_host {
-        env.insert(name.clone(), onnx_tensor_from_ctx(ctx, name, t)?)
+        env.insert(name.clone(), onnx_tensor_from_ctx(mut ctx, name, t)?)
     }
 }
 
@@ -968,7 +968,7 @@ fn onnx_eval_node_ext(
 ) -> bool needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let op = node.op_type.clone()
     if !onnx_cpu_keeps_context(op.clone()) {
-        onnx_cpu_sync_inputs(ctx, mut env, ctx_env, resident, node)?
+        onnx_cpu_sync_inputs(mut ctx, mut env, ctx_env, resident, node)?
     }
     if op == "Resize" {
         let resized = onnx_resize(env, prog, inputs, node, out_name.clone())?
@@ -1152,7 +1152,7 @@ fn onnx_eval_node_ext(
         let result = t
         if op == "Slice" {
             for ii in 1u64..node.inputs.len() {
-                onnx_cpu_sync_name(ctx, mut env, ctx_env, resident, node.inputs[ii].clone())?
+                onnx_cpu_sync_name(mut ctx, mut env, ctx_env, resident, node.inputs[ii].clone())?
             }
             result = onnx_apply_slice(mut ctx, t, env, prog, inputs, node)?
         } else if op == "GlobalAveragePool" {
@@ -1162,7 +1162,7 @@ fn onnx_eval_node_ext(
             result = ctx.mean_dims(t, spatial.view_of(), true)?
         } else if op == "ReduceMean" {
             if node.inputs.len() > 1u64 {
-                onnx_cpu_sync_name(ctx, mut env, ctx_env, resident, node.inputs[1u64].clone())?
+                onnx_cpu_sync_name(mut ctx, mut env, ctx_env, resident, node.inputs[1u64].clone())?
             }
             let axes = if node.inputs.len() > 1u64 { onnx_vector(env, prog, inputs, node, 1u64)? } else { attr_ints(node, "axes") }
             let _mask = onnx_axes_mask(axes.view_of(), rank)?
@@ -1689,13 +1689,13 @@ fn onnx_eval_node_cpu(
     let op = node.op_type.clone()
     let out_name = if !node.outputs.is_empty() { node.outputs[0u64].clone() } else { "" }
     if !onnx_cpu_keeps_context(op.clone()) {
-        onnx_cpu_sync_inputs(ctx, mut env, ctx_env, resident, node)?
+        onnx_cpu_sync_inputs(mut ctx, mut env, ctx_env, resident, node)?
     }
     if onnx_cpu_keeps_context(op.clone()) && onnx_cpu_eval_resident(prog, inputs, mut env, node, out_name.clone(), mut ctx, mut ctx_env, mut resident, keep_host)? {
         return ()
     }
     if onnx_cpu_keeps_context(op.clone()) {
-        onnx_cpu_sync_inputs(ctx, mut env, ctx_env, resident, node)?
+        onnx_cpu_sync_inputs(mut ctx, mut env, ctx_env, resident, node)?
     }
     if op == "Gemm" || op == "MatMul" {
         if node.inputs.len() < 2u64 {
@@ -1715,7 +1715,7 @@ fn onnx_eval_node_cpu(
             let lhs = ctx.from_f32_slice(a.data.view_of(), a.dims.view_of(), false)?
             let rhs = ctx.from_f32_slice(b.data.view_of(), b.dims.view_of(), false)?
             let product = ctx.matmul(lhs, rhs)?
-            env.insert(out_name.clone(), onnx_tensor_from_ctx(ctx, out_name.clone(), product)?)
+            env.insert(out_name.clone(), onnx_tensor_from_ctx(mut ctx, out_name.clone(), product)?)
             resident.insert(out_name.clone(), false)
             return ()
         }
@@ -1796,7 +1796,7 @@ fn onnx_eval_node_cpu(
         let y = if n == 0u64 { t } else { ctx.softmax(t, axis.to_i64())? }
         onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
     } else if op == "RMSNormalization" || op == "LayerNormalization" {
-        onnx_cpu_sync_inputs(ctx, mut env, ctx_env, resident, node)?
+        onnx_cpu_sync_inputs(mut ctx, mut env, ctx_env, resident, node)?
         let y = onnx_normalize_f32(prog, inputs, env, node, mut ctx)?
         env.insert(out_name.clone(), OnnxTensor { name: out_name.clone(), dims: move y.dims, data: move y.data })
         resident.insert(out_name.clone(), false)
@@ -1878,7 +1878,7 @@ pub fn run_onnx_f32_profile(prog: view OnnxProgram, inputs: [OnnxTensor]) -> (Ve
         let oname = prog.output_names[i].clone()
         if onnx_cpu_resident(resident, oname.clone()) {
             let t = ctx_env.get(oname.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX output missing" } }
-            outs.push(onnx_tensor_from_ctx(ctx, oname, t)?)
+            outs.push(onnx_tensor_from_ctx(mut ctx, oname, t)?)
         } else {
             let .Some(ot) = onnx_lookup(env, prog, inputs, oname) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX output missing" } }
             outs.push(ot.to_owned())
@@ -1928,7 +1928,7 @@ fn onnx_sync_to_cpu(
         if env.get_view_str(name.clone()).is_none() {
             let td = dev_env.get(name.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing dev input ${name}" } }
             let hc = ctx.to_device_backend(td, marrow_core.Device.Cpu)?
-            env.insert(name.clone(), onnx_tensor_from_ctx(ctx, name, hc)?)
+            env.insert(name.clone(), onnx_tensor_from_ctx(mut ctx, name, hc)?)
         }
     }
 }
@@ -2396,7 +2396,7 @@ pub fn run_onnx_device(
                 let (h, w) = onnx_spatial_dims(node, x_dims.view_of(), .None)?
                 if onnx_gpu_avgpool_ok(h, w, attr_i(node, "ceil_mode", 0i64) == 1i64, attr_i(node, "count_include_pad", 0i64) == 1i64) {
                     let tx = onnx_ensure_dev(mut ctx, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), target)?
-                    let ty = onnx_gpu_avg_pool(mut ctx, tx, h, w)?
+                    let ty = onnx_gpu_avg_pool(mut ctx, tx, h, w, attr_i(node, "count_include_pad", 0i64) == 1i64)?
                     dev_env.insert(out_name.clone(), ty)
                     on_dev.insert(out_name.clone(), true)
                     handled = true
@@ -2528,8 +2528,8 @@ pub fn run_onnx_device(
         let oname = prog.output_names[i].clone()
         if on_dev.lookup(oname.clone()) is .Some(true) {
             let td = dev_env.get(oname.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX output missing on device" } }
-            let hc = ctx.to_device_backend(td, marrow_core.Device.Cpu)?
-            outs.push(onnx_tensor_from_ctx(ctx, oname, hc)?)
+            let hc = ctx.to_host(td)?
+            outs.push(onnx_tensor_from_ctx(mut ctx, oname, hc)?)
         } else {
             let .Some(ot) = onnx_lookup(env, prog, inputs, oname) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX output missing" } }
             outs.push(clone_onnx_tensor(ot))

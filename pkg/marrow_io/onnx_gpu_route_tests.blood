@@ -26,7 +26,7 @@ test "onnx GPU router keeps matching PP-OCR ops on device" {
     assert(!onnx_gpu_conv_transpose_ok([1i64, 0i64, 0i64, 0i64]))
     let window = OnnxWindow { kernel: 2u64, stride: 2i64, dilation: 1i64, before: 0i64, after: 0i64, extent: 2u64 }
     assert(onnx_gpu_avgpool_ok(window, window, false, false))
-    assert(!onnx_gpu_avgpool_ok(window, window, false, true))
+    assert(onnx_gpu_avgpool_ok(window, window, true, true))
     let (oh, ow, ok) = onnx_gpu_resize_hw([1u64, 3u64, 8u64, 8u64], [1.0f32, 1.0f32, 2.0f32, 2.0f32], [], []) catch { _ => (0u64, 0u64, false) }
     assert(ok && oh == 16u64 && ow == 16u64)
 }
@@ -57,6 +57,21 @@ test "onnx CPU HardSigmoid Clip Pow BatchNormalization AveragePool still match" 
             let pool_attrs = [make_attr_ints("kernel_shape", [2i64, 2i64])]
             let pooled = run_single_node("AveragePool", [pool_x], ["Y"], pool_attrs)?
             assert(pooled[0].data.len() == 1u64 && std.f32.abs(pooled[0].data[0] - 2.5f32) < 1.0e-5f32)
+            let edge = onnx_test_operand("X", [1u64, 1u64, 3u64, 3u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32])
+            let ceil_attrs = [make_attr_ints("kernel_shape", [2i64, 2i64]), make_attr_ints("strides", [2i64, 2i64]), make_attr_i("ceil_mode", 1i64)]
+            let ceil_y = run_single_node("AveragePool", [edge.clone()], ["Y"], ceil_attrs)?
+            assert(ceil_y[0].dims.len() == 4u64 && ceil_y[0].dims[2] == 2u64 && ceil_y[0].dims[3] == 2u64)
+            assert(std.f32.abs(ceil_y[0].data[0] - 3.0f32) < 1.0e-5f32)
+            assert(std.f32.abs(ceil_y[0].data[1] - 4.5f32) < 1.0e-5f32)
+            assert(std.f32.abs(ceil_y[0].data[2] - 7.5f32) < 1.0e-5f32)
+            assert(std.f32.abs(ceil_y[0].data[3] - 9.0f32) < 1.0e-5f32)
+            let pad_attrs = [make_attr_ints("kernel_shape", [2i64, 2i64]), make_attr_ints("pads", [1i64, 1i64, 1i64, 1i64]), make_attr_i("count_include_pad", 1i64)]
+            let pad_y = run_single_node("AveragePool", [onnx_test_operand("X", [1u64, 1u64, 1u64, 1u64], [4.0f32])], ["Y"], pad_attrs)?
+            assert(pad_y[0].data.len() == 4u64)
+            assert(std.f32.abs(pad_y[0].data[0] - 1.0f32) < 1.0e-5f32)
+            let pad_skip = [make_attr_ints("kernel_shape", [2i64, 2i64]), make_attr_ints("pads", [1i64, 1i64, 1i64, 1i64]), make_attr_i("count_include_pad", 0i64)]
+            let skip_y = run_single_node("AveragePool", [onnx_test_operand("X", [1u64, 1u64, 1u64, 1u64], [4.0f32])], ["Y"], pad_skip)?
+            assert(std.f32.abs(skip_y[0].data[0] - 4.0f32) < 1.0e-5f32)
         } catch { _ => assert(false) }
     }
 }

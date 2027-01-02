@@ -535,6 +535,60 @@ pub fn Context.avg_pool2d(mut ctx: Context, x: Tensor, kh: u64, kw: u64, sh: u64
     ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
 }
 
+/// ONNX AveragePool. `ceil_mode` is already reflected in `out_h` and `out_w`.
+pub fn Context.avg_pool2d_onnx(
+    mut ctx: Context, x: Tensor,
+    kh: u64, kw: u64, sh: u64, sw: u64,
+    pad_top: i64, pad_left: i64, pad_bottom: i64, pad_right: i64,
+    dil_h: i64, dil_w: i64, out_h: u64, out_w: u64, count_include_pad: bool,
+) -> Tensor needs { Backend } fails { MarrowError } {
+    let m = ctx.resolve_meta(x)?
+    check_pool_input(m, 4u8)?
+    if sh == 0u64 || sw == 0u64 || dil_h <= 0i64 || dil_w <= 0i64 || pad_top < 0i64 || pad_left < 0i64 || pad_bottom < 0i64 || pad_right < 0i64 {
+        fail MarrowError.ShapeMismatch { detail: "avg_pool2d_onnx invalid window" }
+    }
+    check_spatial_size([m.shape[0], m.shape[1], out_h, out_w])?
+    if dev_is_gpu(m.device) {
+        let (yt, _it) = ctx.dev_pool2d_fwd_ex(x, DEV_POOL_AVG, out_h, out_w, kh, kw, sh.to_i64(), sw.to_i64(), pad_top, pad_left, pad_bottom, pad_right, dil_h, dil_w, count_include_pad)?
+        return yt
+    }
+    let batch = m.shape[0u64]
+    let channels = m.shape[1u64]
+    let in_h = m.shape[2u64]
+    let in_w = m.shape[3u64]
+    let xv = ctx.to_f32_vec(x)?
+    let (out_data, bucket) = ctx.pop_f32_buf(batch * channels * out_h * out_w)
+    for n in 0u64..batch {
+        for c in 0u64..channels {
+            for oh in 0u64..out_h {
+                for ow in 0u64..out_w {
+                    let s: f64 = 0.0f64
+                    let cnt: u64 = 0u64
+                    for ky in 0u64..kh {
+                        for kx in 0u64..kw {
+                            let iy = oh.to_i64() * sh.to_i64() - pad_top + ky.to_i64() * dil_h
+                            let ix = ow.to_i64() * sw.to_i64() - pad_left + kx.to_i64() * dil_w
+                            if iy >= 0i64 && ix >= 0i64 && iy < in_h.to_i64() && ix < in_w.to_i64() {
+                                s += xv[((n * channels + c) * in_h + iy.to_u64()) * in_w + ix.to_u64()].to_f64()
+                                cnt += 1u64
+                            } else if count_include_pad && iy < in_h.to_i64() + pad_bottom && ix < in_w.to_i64() + pad_right {
+                                cnt += 1u64
+                            }
+                        }
+                    }
+                    out_data[((n * channels + c) * out_h + oh) * out_w + ow] = if cnt > 0u64 { (s / cnt.to_f64()).to_f32() } else { 0.0f32 }
+                }
+            }
+        }
+    }
+    let out_sh = zero_shape()
+    out_sh[0u64] = batch
+    out_sh[1u64] = channels
+    out_sh[2u64] = out_h
+    out_sh[3u64] = out_w
+    ctx.register_f32_tensor(move out_data, bucket, out_sh, 4u8, false)
+}
+
 pub fn Context.avg_pool2d_backward(mut ctx: Context, grad_out: Tensor, in_h: u64, in_w: u64, kh: u64, kw: u64, sh: u64, sw: u64, ph: u64, pw: u64) -> Tensor needs { Backend } fails { MarrowError } {
     let gm = ctx.resolve_meta(grad_out)?
     check_pool_input(gm, 4u8)?
