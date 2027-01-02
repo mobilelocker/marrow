@@ -681,14 +681,16 @@ fn onnx_cpu_keeps_context(op: str) -> bool {
         op == "Add" || op == "Sub" || op == "Mul" || op == "Div" ||
         op == "MatMul" || op == "Gemm" || op == "Reshape" || op == "Flatten" ||
         op == "Squeeze" || op == "Unsqueeze" || op == "Identity" ||
-        op == "GridSample" || op == "Concat" || op == "Split" || op == "Clip"
+        op == "GridSample" || op == "Concat" || op == "Split" || op == "Clip" ||
+        op == "Resize" || op == "MaxPool" || op == "AveragePool"
 }
 
 /// These ops read the activation from the resident context. A host copy of that
-/// activation is unused. Slice and ReduceMean still copy their small index inputs.
+/// activation is unused. Slice, ReduceMean, and Resize still copy their small index inputs.
 fn onnx_cpu_reads_resident_activation(op: str) -> bool {
     op == "Conv" || op == "ConvTranspose" || op == "Softmax" || op == "Sqrt" || op == "Tanh" || op == "Erf" ||
-        op == "Slice" || op == "ReduceMean" || op == "GlobalAveragePool" || op == "Transpose"
+        op == "Slice" || op == "ReduceMean" || op == "GlobalAveragePool" || op == "Transpose" ||
+        op == "Resize" || op == "MaxPool" || op == "AveragePool"
 }
 
 fn onnx_binary_f32(op: str, x: f32, y: f32) -> f32 {
@@ -1008,9 +1010,18 @@ fn onnx_eval_node_ext(
         onnx_cpu_sync_inputs(mut ctx, mut env, ctx_env, resident, node)?
     }
     if op == "Resize" {
-        let resized = onnx_resize(env, prog, inputs, node, out_name.clone())?
-        env.insert(out_name.clone(), move resized)
-        resident.insert(out_name.clone(), false)
+        // Scales and sizes stay on the host. The activation is read from the resident context.
+        for ii in 1u64..node.inputs.len() {
+            if !node.inputs[ii].is_empty() {
+                onnx_cpu_sync_name(mut ctx, mut env, ctx_env, resident, node.inputs[ii].clone())?
+            }
+        }
+        let t = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[0u64].clone())?
+        let x_dims = onnx_cpu_dims(ctx, t)?
+        let x_data = ctx.to_f32_vec(t)?
+        let resized = onnx_resize(env, prog, inputs, node, out_name.clone(), x_dims.view_of(), x_data.view_of())?
+        let y = ctx.from_f32_slice(resized.data.view_of(), resized.dims.view_of(), false)?
+        onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
         return true
     }
     if op == "Sqrt" || op == "Tanh" || op == "Erf" {
@@ -1105,13 +1116,16 @@ fn onnx_eval_node_ext(
         return true
     }
     if op == "MaxPool" || op == "AveragePool" {
-        let .Some(x) = onnx_lookup(env, prog, inputs, node.inputs[0u64]) else { fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing Pool X" } }
-        let (h, w) = onnx_spatial(node, x, .None)?
+        let t = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[0u64].clone())?
+        let x_dims = onnx_cpu_dims(ctx, t)?
+        if x_dims.len() != 4u64 { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Pool expects NCHW input" } }
+        let x_data = ctx.to_f32_vec(t)?
+        let (h, w) = onnx_spatial_dims(node, x_dims.view_of(), .None)?
         let include = attr_i(node, "count_include_pad", 0i64) == 1i64
-        let b = x.dims[0]
-        let ch = x.dims[1]
-        let hi = x.dims[2]
-        let wi = x.dims[3]
+        let b = x_dims[0]
+        let ch = x_dims[1]
+        let hi = x_dims[2]
+        let wi = x_dims[3]
         let ho = h.extent
         let wo = w.extent
         let out_d = Vec.with_capacity<f32>(b * ch * ho * wo)
@@ -1128,7 +1142,7 @@ fn onnx_eval_node_ext(
                                 let iw = ow.to_i64() * w.stride - w.before + dx.to_i64() * w.dilation
                                 if ih >= 0i64 && ih < hi.to_i64() && iw >= 0i64 && iw < wi.to_i64() {
                                     let idx = ((bi * ch + ci) * hi + ih.to_u64()) * wi + iw.to_u64()
-                                    let val = x.data[idx]
+                                    let val = x_data[idx]
                                     if is_max { if val > acc { acc = val } }
                                     else {
                                         acc += val
@@ -1145,7 +1159,8 @@ fn onnx_eval_node_ext(
             }
         }
         let dims = Vec.new<u64>(); dims.push(b); dims.push(ch); dims.push(ho); dims.push(wo)
-        env.insert(out_name.clone(), OnnxTensor { name: out_name, dims: move dims, data: move out_d })
+        let y = ctx.from_f32_slice(out_d.view_of(), dims.view_of(), false)?
+        onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
         return true
     }
     if op == "Concat" {
