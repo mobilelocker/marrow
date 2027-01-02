@@ -705,11 +705,21 @@ fn Context.take_f32_reuse(mut ctx: Context, numel: u64) -> (Vec<f32>, u64) {
 }
 
 pub fn Context.pop_f32_buf(mut ctx: Context, numel: u64) -> (Vec<f32>, u64) {
-    let (data, bucket) = ctx.take_f32_capacity(numel)
-    for _idx in 0u64..numel {
-        data.push(0.0f32)
+    let (data, bucket) = ctx.take_f32_reuse(numel)
+    if data.len() == numel {
+        let zero = std.simd.f32x8.splat(0.0f32)
+        let idx = 0u64
+        while idx + 8u64 <= numel {
+            std.simd.f32x8.store_slice(zero, mut data, idx)
+            idx += 8u64
+        }
+        while idx < numel {
+            data[idx] = 0.0f32
+            idx += 1u64
+        }
+        return (data, bucket)
     }
-    (data, bucket)
+    (Vec.filled<f32>(numel, 0.0f32), bucket)
 }
 
 pub fn Context.pop_byte_buf(mut ctx: Context, byte_len: u64) -> (Vec<u8>, u64) {
@@ -1655,8 +1665,14 @@ pub fn Context.from_f32_slice(mut ctx: Context, values: [f32], dims: [u64], pinn
         fail MarrowError.ShapeMismatch { detail: "from_f32_slice length mismatch" }
     }
     let (data, bucket) = ctx.pop_f32_buf(numel)
-    for idx in 0u64..numel {
+    let idx = 0u64
+    while idx + 8u64 <= numel {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(values, idx), mut data, idx)
+        idx += 8u64
+    }
+    while idx < numel {
         data[idx] = values[idx]
+        idx += 1u64
     }
     ctx.register_f32_tensor(move data, bucket, shape, rank, pinned)
 }
@@ -2205,8 +2221,22 @@ pub fn Context.to_f32_vec(ctx: Context, t: Tensor) -> Vec<f32> fails { MarrowErr
         match storages_view[s_idx].buf {
             StorageBuf.CpuF32 { data } => {
                 let off = meta.storage_offset.to_u64()
-                for i in 0u64..numel {
+                let i = 0u64
+                while i + 8u64 <= numel {
+                    let chunk = std.simd.f32x8.load_slice(data, off + i)
+                    out.push(chunk.lane(0u64))
+                    out.push(chunk.lane(1u64))
+                    out.push(chunk.lane(2u64))
+                    out.push(chunk.lane(3u64))
+                    out.push(chunk.lane(4u64))
+                    out.push(chunk.lane(5u64))
+                    out.push(chunk.lane(6u64))
+                    out.push(chunk.lane(7u64))
+                    i += 8u64
+                }
+                while i < numel {
                     out.push(data[off + i])
+                    i += 1u64
                 }
                 return out
             }

@@ -1865,6 +1865,11 @@ pub fn run_onnx_f32(prog: view OnnxProgram, inputs: [OnnxTensor]) -> Vec<OnnxTen
 
 /// Same execution as `run_onnx_f32`, plus elapsed milliseconds and call counts by op type.
 pub fn run_onnx_f32_profile(prog: view OnnxProgram, inputs: [OnnxTensor]) -> (Vec<OnnxTensor>, Vec<OnnxOpTime>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let (outs, times, _node_ms) = run_onnx_f32_profile_nodes(prog, inputs)?
+    (move outs, move times)
+}
+
+pub fn run_onnx_f32_profile_nodes(prog: view OnnxProgram, inputs: [OnnxTensor]) -> (Vec<OnnxTensor>, Vec<OnnxOpTime>, Vec<f64>) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     let env = Map.new<str, OnnxTensor>()
     let ctx = marrow_core.Context.default(0u64)
     let ctx_env = Map.new<str, marrow_core.Tensor>()
@@ -1881,12 +1886,14 @@ pub fn run_onnx_f32_profile(prog: view OnnxProgram, inputs: [OnnxTensor]) -> (Ve
         }
     }
     let times = Map.new<str, OnnxOpTime>()
+    let node_ms = Vec.with_capacity<f64>(prog.nodes.len())
     for ni in 0u64..prog.nodes.len() {
         let node = prog.nodes[ni]
         onnx_check_arity(node)?
         let t0 = std.perf.now_ns()
         onnx_eval_node_cpu(prog, inputs, mut env, node, mut ctx, mut ctx_env, mut resident, false)?
         let t1 = std.perf.now_ns()
+        node_ms.push((t1 - t0).to_f64() / 1000000.0f64)
         onnx_note_time(mut times, node.op_type.clone(), (t1 - t0).to_f64() / 1000000.0f64)
         for ii in 0u64..node.inputs.len() {
             let name = node.inputs[ii].clone()
@@ -1923,7 +1930,7 @@ pub fn run_onnx_f32_profile(prog: view OnnxProgram, inputs: [OnnxTensor]) -> (Ve
             rows.push(OnnxOpTime { op: row.op.clone(), ms: row.ms, calls: row.calls })
         }
     }
-    (move outs, move rows)
+    (move outs, move rows, move node_ms)
 }
 
 fn onnx_ensure_dev(
