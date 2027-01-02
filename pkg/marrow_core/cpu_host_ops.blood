@@ -222,25 +222,35 @@ pub fn cpu_conv3x3_f32(
 ) {
     let hw_out = h_out * w_out
     let has_bias = bias.len() >= c_out
+    let row = Vec.with_capacity<f32>(w_out)
+    for _i in 0u64..w_out { row.push(0.0f32) }
     let plane = plane0
     while plane < plane1 {
         let oc = plane % c_out
         let batch = plane / c_out
         let out_base = (plane - plane0) * hw_out
         let bv = if has_bias { bias[oc] } else { 0.0f32 }
-        for p in 0u64..hw_out { out[out_base + p] = bv }
-        for ic in 0u64..c_in {
-            let in_base = ((batch * c_in + ic) * h_in) * w_in
-            let w_base = ((oc * c_in + ic) * 3u64) * 3u64
-            for ky in 0u64..3u64 {
-                for kx in 0u64..3u64 {
-                    let wv = weight[w_base + ky * 3u64 + kx]
-                    let w8 = std.simd.f32x8.splat(wv)
-                    for oh in 0u64..h_out {
-                        let ih = oh.to_i64() - pad_h + ky.to_i64()
-                        if ih < 0i64 || ih >= h_in.to_i64() { continue }
-                        let in_row = in_base + ih.to_u64() * w_in
-                        let out_row = out_base + oh * w_out
+        for oh in 0u64..h_out {
+            let bias8 = std.simd.f32x8.splat(bv)
+            let ow0 = 0u64
+            while ow0 + 8u64 <= w_out {
+                std.simd.f32x8.store_slice(bias8, mut row, ow0)
+                ow0 += 8u64
+            }
+            while ow0 < w_out {
+                row[ow0] = bv
+                ow0 += 1u64
+            }
+            for ic in 0u64..c_in {
+                let in_base = ((batch * c_in + ic) * h_in) * w_in
+                let w_base = ((oc * c_in + ic) * 3u64) * 3u64
+                for ky in 0u64..3u64 {
+                    let ih = oh.to_i64() - pad_h + ky.to_i64()
+                    if ih < 0i64 || ih >= h_in.to_i64() { continue }
+                    let in_row = in_base + ih.to_u64() * w_in
+                    for kx in 0u64..3u64 {
+                        let wv = weight[w_base + ky * 3u64 + kx]
+                        let w8 = std.simd.f32x8.splat(wv)
                         let iw0 = 0i64 - pad_w + kx.to_i64()
                         let ow_start: u64 = if iw0 < 0i64 { (0i64 - iw0).to_u64() } else { 0u64 }
                         let max_ow_i = w_in.to_i64() - iw0
@@ -248,16 +258,26 @@ pub fn cpu_conv3x3_f32(
                         let ow = ow_start
                         while ow + 8u64 <= ow_end {
                             let iv = std.simd.f32x8.load_slice(input, in_row + (ow.to_i64() + iw0).to_u64())
-                            let ov = std.simd.f32x8.load_slice(out, out_row + ow)
-                            std.simd.f32x8.store_slice(std.simd.f32x8.fma(iv, w8, ov), mut out, out_row + ow)
+                            let ov = std.simd.f32x8.load_slice(row.view_of(), ow)
+                            std.simd.f32x8.store_slice(std.simd.f32x8.fma(iv, w8, ov), mut row, ow)
                             ow += 8u64
                         }
                         while ow < ow_end {
-                            out[out_row + ow] = out[out_row + ow] + input[in_row + (ow.to_i64() + iw0).to_u64()] * wv
+                            row[ow] = row[ow] + input[in_row + (ow.to_i64() + iw0).to_u64()] * wv
                             ow += 1u64
                         }
                     }
                 }
+            }
+            let out_row = out_base + oh * w_out
+            let j = 0u64
+            while j + 8u64 <= w_out {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(row.view_of(), j), mut out, out_row + j)
+                j += 8u64
+            }
+            while j < w_out {
+                out[out_row + j] = row[j]
+                j += 1u64
             }
         }
         plane += 1u64
