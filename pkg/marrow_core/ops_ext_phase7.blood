@@ -88,6 +88,22 @@ pub fn Context.matmul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { 
     if k_dim != k_rhs {
         fail MarrowError.ShapeMismatch { detail: "matmul inner dim mismatch: ${k_dim} vs ${k_rhs}" }
     }
+    // A leading batch of 1 is one matrix product. Fold it so the GEMM reads the
+    // resident storage instead of copying both operands into fresh vectors.
+    if !a_squeeze && !b_squeeze && am.rank >= 2u8 && bm.rank == 2u8 {
+        let batch_elems: u64 = 1u64
+        for i in 0u64..(am.rank.to_u64() - 2u64) { batch_elems *= am.shape[i] }
+        if batch_elems == 1u64 {
+            let a_c = ctx.contiguous(a)?
+            let b_c = ctx.contiguous(b)?
+            let a2 = ctx.view(a_c, [m_dim, k_dim])?
+            let prod = ctx.mm(a2, b_c)?
+            let out_dims = Vec.with_capacity<u64>(am.rank.to_u64())
+            for i in 0u64..(am.rank.to_u64() - 1u64) { out_dims.push(am.shape[i]) }
+            out_dims.push(n_dim)
+            return ctx.view(prod, out_dims.view_of())?
+        }
+    }
     let a_batch_rk = a_rk - 2u8
     let b_batch_rk = b_rk - 2u8
     let batch_rk = if a_batch_rk >= b_batch_rk { a_batch_rk } else { b_batch_rk }
@@ -114,8 +130,8 @@ pub fn Context.matmul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { 
     let a_b_strides = contiguous_strides(a_pad, batch_rk)
     let b_b_strides = contiguous_strides(b_pad, batch_rk)
     let o_b_strides = contiguous_strides(out_sh, batch_rk)
-    let av = ctx.to_f32_vec(a)?
-    let bv = ctx.to_f32_vec(b)?
+    let av = ctx.to_f32_vec_backend(a)?
+    let bv = ctx.to_f32_vec_backend(b)?
     let mk = m_dim * k_dim
     let kn = k_dim * n_dim
     let mn = m_dim * n_dim

@@ -379,6 +379,41 @@ fn onnx_sess_eval_cpu_node(
     onnx_eval_node_cpu(prog, inputs, mut env, node, mut ctx, mut ctx_env, mut resident, true)?
 }
 
+fn onnx_sess_release_dead(
+    prog: view OnnxProgram,
+    inputs: [OnnxTensor],
+    mut env: Map<str, OnnxTensor>,
+    mut ctx: marrow_core.Context,
+    mut cpu_env: Map<str, marrow_core.Tensor>,
+    mut resident: Map<str, bool>,
+    last_use: view Map<str, u64>,
+    ni: u64,
+) fails { marrow_core.MarrowError } {
+    let node = prog.nodes[ni]
+    for ii in 0u64..node.inputs.len() {
+        let name = node.inputs[ii].clone()
+        if name.is_empty() { continue }
+        if prog.initializers.lookup(name.clone()).is_some() { continue }
+        let .Some(last) = last_use.lookup(name.clone()) else { continue }
+        if last != ni { continue }
+        let keep = false
+        for oi in 0u64..prog.output_names.len() {
+            if prog.output_names[oi] == name { keep = true }
+        }
+        for si in 0u64..inputs.len() {
+            if inputs[si].name == name { keep = true }
+        }
+        if keep { continue }
+        if resident.lookup(name.clone()) is .Some(true) {
+            let t = cpu_env.get(name.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing cached tensor ${name}" } }
+            ctx.unpin_and_release(t)?
+            resident.insert(name.clone(), false)
+        }
+        cpu_env.remove(name.clone())
+        env.remove(name.clone())
+    }
+}
+
 fn onnx_sess_run_graph(
     mut sess: OnnxDeviceSession,
     prog: view OnnxProgram,
@@ -391,6 +426,18 @@ fn onnx_sess_run_graph(
     let cpu_env = Map.new<str, marrow_core.Tensor>()
     let cpu_resident = Map.new<str, bool>()
     let used_cpu = false
+    let last_use = Map.new<str, u64>()
+    if sess.target == marrow_core.Device.Cpu {
+        for ni in 0u64..prog.nodes.len() {
+            let node = prog.nodes[ni]
+            for ii in 0u64..node.inputs.len() {
+                if !node.inputs[ii].is_empty() { last_use.insert(node.inputs[ii].clone(), ni) }
+            }
+            for oi in 0u64..node.outputs.len() {
+                if !node.outputs[oi].is_empty() { last_use.insert(node.outputs[oi].clone(), ni) }
+            }
+        }
+    }
 
     for ni in 0u64..prog.nodes.len() {
         let node = prog.nodes[ni]
@@ -1118,6 +1165,9 @@ fn onnx_sess_run_graph(
             for oi in 0u64..node.outputs.len() {
                 if !node.outputs[oi].is_empty() { on_dev.insert(node.outputs[oi].clone(), false) }
             }
+        }
+        if sess.target == marrow_core.Device.Cpu {
+            onnx_sess_release_dead(prog, inputs, mut env, mut sess.ctx, mut cpu_env, mut cpu_resident, last_use, ni)?
         }
     }
 
