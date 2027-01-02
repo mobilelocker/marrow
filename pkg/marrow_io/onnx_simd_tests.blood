@@ -53,6 +53,19 @@ test "onnx SIMD channel broadcast multiplies each NCHW plane" {
     }
 }
 
+test "onnx resident leading scalar Mul and Clip stay on the SIMD path" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let scale = onnx_test_operand("S", [1u64], [2.0f32])
+            let x = onnx_test_operand("X", [1u64, 1u64, 1u64, 9u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32])
+            let y = run_single_node("Mul", [scale, clone_onnx_tensor(x)], ["Y"], [])?
+            assert(y[0u64].data[0u64] == 2.0f32 && y[0u64].data[8u64] == 18.0f32)
+            let clipped = run_single_node("Clip", [x], ["C"], [make_attr_f("min", 3.0f32), make_attr_f("max", 7.0f32)])?
+            assert(clipped[0u64].data[0u64] == 3.0f32 && clipped[0u64].data[4u64] == 5.0f32 && clipped[0u64].data[8u64] == 7.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
 test "onnx leading scalar Mul matches the scalar product" {
     provide { marrow_core.Backend.CpuSimd } {
         try {

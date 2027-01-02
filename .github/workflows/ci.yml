@@ -64,3 +64,11 @@ jobs:
           if [ -f tests/regression_guard.py ]; then
             python3 tests/regression_guard.py
           fi
+
+      - name: Guard detection latency
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet numpy pillow
+          blood build ppocr_cpu_bench.main --release --frozen -o build/ppocr_cpu_bench
+          python3 tools/ppocr_ort_bench.py --guard-det --threads 4 --runs 5 --warmup 1 --binary build/ppocr_cpu_bench

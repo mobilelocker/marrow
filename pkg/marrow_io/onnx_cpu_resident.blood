@@ -46,6 +46,7 @@ fn onnx_cpu_eval_resident(
         }
         let ta = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[0u64].clone())?
         let tb = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[1u64].clone())?
+        // Context add, mul, sub and div use the SIMD broadcast kernels on CPU.
         let y = if op == "Add" { ctx.add(ta, tb)? }
             else if op == "Sub" { ctx.sub(ta, tb)? }
             else if op == "Mul" { ctx.mul(ta, tb)? }
