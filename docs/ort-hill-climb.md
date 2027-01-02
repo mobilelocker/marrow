@@ -35,6 +35,7 @@ Heron scores must stay within max abs `1e-3`. Boxes and labels must match for ev
 | resident Add, Mul, and Clip use the SIMD broadcast kernels | 1701.587 | 882.289 | 5475.015 | 12.606 | 6.344 | 13.114 | kept |
 | blocked GEMM for NN products with K at least 256 | 1674.015 | 782.601 | 3971.316 | 11.172 | 5.670 | 9.514 | kept |
 | SIMD row copies in stride-1 im2col | 1708.729 | 797.993 | 3862.207 | 11.788 | 5.787 | 9.462 | kept |
+| fuse Conv with Relu, HardSwish, or HardSigmoid | 1588.250 | 709.466 | 3980.449 | 14.528 | 5.334 | 9.559 | kept |
 
 Baseline parity passed on all cases. Detection max abs stayed under `4e-4`. Recognition logits stayed under `6e-6`, and decoded text matched ONNX Runtime.
 
@@ -49,5 +50,7 @@ Same-session medians before this change were detection `3374.926 ms`, recognitio
 NN GEMM with `K` below `256` stays on the row kernel. Larger `K`, including Heron 3x3 im2col, uses the blocked 6x16 kernel. At 4 threads that cut Heron from `5475.015 ms` to `3971.316 ms` and recognition batch 8 from `882.289 ms` to `782.601 ms`. Detection stayed flat. Parity passed.
 
 Stride-1 im2col copies each interior output row with SIMD loads. A same-session check cut Heron from `5797.9 ms` to `4169.2 ms`. Detection was slightly faster and recognition stayed flat. The fixed benchmark medians are detection `1708.729 ms`, recognition `797.993 ms`, and Heron `3862.207 ms`. Parity passed.
+
+BatchNormalization and constant affine folding were already in the load optimizer. One detection BatchNormalization remains because it follows an Add, not a Conv. The next change fuses a following Relu, HardSwish, or HardSigmoid into Conv and runs HardSwish and HardSigmoid with SIMD. A same-session check moved detection from `1784.6 ms` to `1745.5 ms` and recognition batch 8 from `860.3 ms` to `795.8 ms`. Heron stayed within noise because its Relu nodes follow Add. The fixed benchmark medians are detection `1588.250 ms`, recognition `709.466 ms`, and Heron `3980.449 ms`. Parity passed.
 
 The CI detection guard now times marrow and ONNX Runtime on the same `1888x736` graph at 4 threads. Each side uses the median of 5 warm runs. The recorded ratio baseline is `11.487`. The guard fails when a later ratio is more than 10 percent worse than that baseline.

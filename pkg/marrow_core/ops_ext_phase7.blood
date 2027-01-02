@@ -679,10 +679,7 @@ pub fn Context.hardsigmoid(mut ctx: Context, a: Tensor) -> Tensor needs { Backen
     }
     let xv = ctx.to_f32_vec(a)?
     let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
-    for i in 0u64..xv.len() {
-        let v = xv[i]
-        out_data[i] = if v <= -3.0f32 { 0.0f32 } else if v >= 3.0f32 { 1.0f32 } else { (v + 3.0f32) / 6.0f32 }
-    }
+    Backend.unary_f32(4u8, 1.0f32 / 6.0f32, 0.5f32, xv.view_of(), mut out_data.view_of_mut())
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }
 
@@ -693,10 +690,7 @@ pub fn Context.hardswish(mut ctx: Context, a: Tensor) -> Tensor needs { Backend 
     }
     let xv = ctx.to_f32_vec(a)?
     let (out_data, bucket) = ctx.pop_f32_buf(xv.len())
-    for i in 0u64..xv.len() {
-        let v = xv[i]
-        out_data[i] = if v <= -3.0f32 { 0.0f32 } else if v >= 3.0f32 { v } else { v * (v + 3.0f32) / 6.0f32 }
-    }
+    Backend.unary_f32(3u8, 1.0f32 / 6.0f32, 0.5f32, xv.view_of(), mut out_data.view_of_mut())
     ctx.register_f32_tensor(move out_data, bucket, meta.shape, meta.rank, false)
 }
 
