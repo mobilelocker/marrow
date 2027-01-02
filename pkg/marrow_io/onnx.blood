@@ -593,7 +593,8 @@ fn onnx_tensor_from_ctx(mut ctx: marrow_core.Context, name: str, t: marrow_core.
     let dims = Vec.with_capacity<u64>(rk)
     for ax in 0u64..rk { dims.push(meta.shape[ax]) }
     let data = ctx.to_f32_vec_host(t)?
-    OnnxTensor { name: name.clone(), dims: move dims, data: move data }
+    let integral = meta.dtype == marrow_core.DType.I64 || meta.dtype == marrow_core.DType.I32 || meta.dtype == marrow_core.DType.Bool
+    OnnxTensor { name: name.clone(), dims: move dims, data: move data, integral: integral }
 }
 
 fn onnx_cpu_resident(resident: view Map<str, bool>, name: str) -> bool {
@@ -1956,11 +1957,9 @@ fn onnx_sync_to_cpu(
 ) needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
     if name.is_empty() { return () }
     if on_dev.lookup(name.clone()) is .Some(true) {
-        if env.get_view_str(name.clone()).is_none() {
-            let td = dev_env.get(name.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing dev input ${name}" } }
-            let hc = ctx.to_device_backend(td, marrow_core.Device.Cpu)?
-            env.insert(name.clone(), onnx_tensor_from_ctx(mut ctx, name, hc)?)
-        }
+        let td = dev_env.get(name.clone()) catch { _ => fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing dev input ${name}" } }
+        let hc = ctx.to_device_backend(td, marrow_core.Device.Cpu)?
+        env.insert(name.clone(), onnx_tensor_from_ctx(mut ctx, name, hc)?)
     }
 }
 
