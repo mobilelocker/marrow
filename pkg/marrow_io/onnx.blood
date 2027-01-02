@@ -2210,8 +2210,8 @@ pub fn run_onnx_device(
                 onnx_eval_node_cpu(prog, inputs, mut env, node, mut ctx, mut cpu_env, mut cpu_resident, true)?
                 on_dev.insert(out_name, false)
             }
-        } else if op == "ReduceMean" || op == "GlobalAveragePool" {
-            if op == "ReduceMean" && node.inputs.len() > 1u64 {
+        } else if op == "ReduceMean" || op == "GlobalAveragePool" || op == "ReduceSum" {
+            if (op == "ReduceMean" || op == "ReduceSum") && node.inputs.len() > 1u64 {
                 onnx_sync_to_cpu(mut ctx, mut env, dev_env, on_dev, node.inputs[1u64].clone())?
             }
             let tx = onnx_ensure_dev(mut ctx, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), target)?
@@ -2227,7 +2227,11 @@ pub fn run_onnx_device(
                 let axes = if node.inputs.len() > 1u64 { onnx_vector(env, prog, inputs, node, 1u64)? } else { attr_ints(node, "axes") }
                 let _mask = onnx_axes_mask(axes.view_of(), rank)?
                 if !axes.is_empty() || attr_i(node, "noop_with_empty_axes", 0i64) == 0i64 {
-                    ty = ctx.mean_dims(tx, axes.view_of(), attr_i(node, "keepdims", 1i64) != 0i64)?
+                    if op == "ReduceSum" {
+                        ty = ctx.sum_dims(tx, axes.view_of(), attr_i(node, "keepdims", 1i64) != 0i64)?
+                    } else {
+                        ty = ctx.mean_dims(tx, axes.view_of(), attr_i(node, "keepdims", 1i64) != 0i64)?
+                    }
                 }
             }
             dev_env.insert(out_name.clone(), ty)
@@ -2363,6 +2367,26 @@ pub fn run_onnx_device(
             let ty = onnx_gpu_batch_norm(mut ctx, tx, ts, tb, tm, tv, attr_f(node, "epsilon", 1.0e-5f32))?
             dev_env.insert(out_name.clone(), ty)
             on_dev.insert(out_name, true)
+        } else if op == "MaxPool" {
+            let .Some(x_dims) = onnx_tensor_dims_any(ctx, prog, inputs, env, dev_env, on_dev, node.inputs[0u64].clone())? else {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing MaxPool X" }
+            }
+            let handled = false
+            if x_dims.len() == 4u64 {
+                let (h, w) = onnx_spatial_dims(node, x_dims.view_of(), .None)?
+                if h.before == h.after && w.before == w.after && h.dilation == 1i64 && w.dilation == 1i64 && attr_i(node, "ceil_mode", 0i64) == 0i64 {
+                    let tx = onnx_ensure_dev(mut ctx, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), target)?
+                    let (ty, _tidx) = ctx.dev_pool2d_fwd(tx, marrow_core.DEV_POOL_MAX, h.extent, w.extent, h.kernel, w.kernel, h.stride, w.stride, h.before, w.before)?
+                    dev_env.insert(out_name.clone(), ty)
+                    on_dev.insert(out_name.clone(), true)
+                    handled = true
+                }
+            }
+            if !handled {
+                onnx_sync_to_cpu(mut ctx, mut env, dev_env, on_dev, node.inputs[0u64].clone())?
+                onnx_eval_node_cpu(prog, inputs, mut env, node, mut ctx, mut cpu_env, mut cpu_resident, true)?
+                on_dev.insert(out_name, false)
+            }
         } else if op == "AveragePool" {
             let .Some(x_dims) = onnx_tensor_dims_any(ctx, prog, inputs, env, dev_env, on_dev, node.inputs[0u64].clone())? else {
                 fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX missing AveragePool X" }
@@ -2484,6 +2508,7 @@ pub fn run_onnx_device(
                 onnx_eval_node_cpu(prog, inputs, mut env, node, mut ctx, mut cpu_env, mut cpu_resident, true)?
                 on_dev.insert(out_name, false)
             }
+        } else if onnx_gpu_decode_node(mut ctx, prog, inputs, mut env, mut dev_env, mut on_dev, node, target)? {
         } else {
             for ii in 0u64..node.inputs.len() {
                 let key = node.inputs[ii].clone()

@@ -100,6 +100,7 @@ __device__ __forceinline__ float dev_unary_fwd_f(int32_t op, float x, float p0, 
         case 28: return erff(x);
         case 29: return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
         case 30: return (x > 0.0f) ? 1.0f : 0.0f;
+        case 32: return floorf(x);
         default: return x;
     }
 }

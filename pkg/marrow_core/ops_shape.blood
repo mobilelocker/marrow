@@ -1,7 +1,7 @@
 /// Shape, view, copy, indexing, scatter/gather, sym metadata, and creation/RNG ops (Spec 02 §§5-6, `#101..#147`).
 namespace marrow_core
 
-pub fn Context.repeat_tensor(mut ctx: Context, a: Tensor, repeats: [u64]) -> Tensor fails { MarrowError } {
+pub fn Context.repeat_tensor(mut ctx: Context, a: Tensor, repeats: [u64]) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
     let in_r = meta.rank.to_u64()
     let out_r = if repeats.len() >= in_r { repeats.len() } else { in_r }
@@ -18,6 +18,17 @@ pub fn Context.repeat_tensor(mut ctx: Context, a: Tensor, repeats: [u64]) -> Ten
     let out_shape = zero_shape()
     for d in 0u64..out_r { out_shape[d] = padded_in[d] * padded_rep[d] }
     let out_numel = compute_numel(out_shape, out_r.to_u8())
+    if dev_is_gpu(meta.device) {
+        let cur = if meta.rank.to_u64() == out_r { a } else { ctx.view(ctx.contiguous(a)?, padded_in[0u64..out_r])? }
+        let tiled = cur
+        for d in 0u64..out_r {
+            if padded_rep[d] <= 1u64 { continue }
+            let parts = Vec.with_capacity<Tensor>(padded_rep[d])
+            for _i in 0u64..padded_rep[d] { parts.push(tiled) }
+            tiled = ctx.cat(parts.view_of(), d.to_i64())?
+        }
+        return tiled
+    }
     let in_strides = contiguous_strides(padded_in, out_r.to_u8())
     let out_strides = contiguous_strides(out_shape, out_r.to_u8())
     let src = ctx.to_f32_vec(a)?

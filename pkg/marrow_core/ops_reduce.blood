@@ -182,8 +182,11 @@ pub fn Context.var_dims(mut ctx: Context, a: Tensor, dims: [i64], correction: f6
     ctx.register_f32_tensor(move out_data, bucket, out_shape, out_rank, false)
 }
 
-pub fn Context.amax(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor fails { MarrowError } {
+pub fn Context.amax(mut ctx: Context, a: Tensor, dims: [i64], keepdim: bool) -> Tensor needs { Backend } fails { MarrowError } {
     let meta = ctx.resolve_meta(a)?
+    if dev_is_gpu(meta.device) {
+        return dev_reduce_dims(mut ctx, a, dims, keepdim, DEV_REDUCE_MAX)?
+    }
     let (out_shape, out_rank, flags) = reduced_layout(meta.shape, meta.rank, dims, keepdim)?
     let out_numel = compute_numel(out_shape, out_rank)
     let out_strides = contiguous_strides(out_shape, out_rank)

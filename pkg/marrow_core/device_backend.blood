@@ -107,6 +107,7 @@ pub const DEV_UNARY_ERF: i64 = 28i64
 pub const DEV_UNARY_SIGN: i64 = 29i64
 pub const DEV_UNARY_GT_ZERO: i64 = 30i64
 pub const DEV_UNARY_HARDTANH: i64 = 31i64
+pub const DEV_UNARY_FLOOR: i64 = 32i64
 
 // Binary sub-opcodes (`ints[0]` for `DEV_OP_BINARY`).
 pub const DEV_BIN_ADD: i64 = 0i64

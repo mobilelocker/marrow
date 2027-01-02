@@ -20,6 +20,40 @@ test "onnx resident MatMul and Reshape match the host product" {
     }
 }
 
+test "onnx decode ops ReduceMax TopK Gather Tile Expand Equal Not Mod And stay correct on CPU" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let x = onnx_test_operand("x", [1u64, 3u64], [1.0f32, 4.0f32, 2.0f32])
+            let mx = run_single_node("ReduceMax", [clone_onnx_tensor(x)], ["y"], [make_attr_ints("axes", [1i64]), make_attr_i("keepdims", 0i64)])?
+            assert(heron_close(mx[0u64].data[0u64], 4.0f32))
+            let k = onnx_test_operand("k", [1u64], [2.0f32])
+            let tk = run_single_node("TopK", [clone_onnx_tensor(x), k], ["v", "i"], [make_attr_i("axis", 1i64)])?
+            assert(heron_close(tk[0u64].data[0u64], 4.0f32) && heron_close(tk[1u64].data[0u64], 1.0f32))
+            let idx = onnx_test_operand("idx", [2u64], [2.0f32, 0.0f32])
+            let g = run_single_node("Gather", [clone_onnx_tensor(x), idx], ["y"], [make_attr_i("axis", 1i64)])?
+            assert(heron_close(g[0u64].data[0u64], 2.0f32) && heron_close(g[0u64].data[1u64], 1.0f32))
+            let reps = onnx_test_operand("reps", [2u64], [1.0f32, 2.0f32])
+            let tile = run_single_node("Tile", [clone_onnx_tensor(x), reps], ["y"], [])?
+            assert(tile[0u64].data.len() == 6u64 && heron_close(tile[0u64].data[3u64], 1.0f32))
+            let shape = onnx_test_operand("shape", [2u64], [2.0f32, 3.0f32])
+            let ex = run_single_node("Expand", [clone_onnx_tensor(x), shape], ["y"], [])?
+            assert(ex[0u64].data.len() == 6u64 && heron_close(ex[0u64].data[4u64], 4.0f32))
+            let eq = run_single_node("Equal", [clone_onnx_tensor(x), onnx_test_operand("s", [], [4.0f32])], ["y"], [])?
+            assert(heron_close(eq[0u64].data[1u64], 1.0f32) && heron_close(eq[0u64].data[0u64], 0.0f32))
+            let nt = run_single_node("Not", [clone_onnx_tensor(eq[0u64])], ["y"], [])?
+            assert(heron_close(nt[0u64].data[1u64], 0.0f32) && heron_close(nt[0u64].data[0u64], 1.0f32))
+            let md = run_single_node("Mod", [onnx_test_operand("a", [1u64], [20.0f32]), onnx_test_operand("b", [1u64], [17.0f32])], ["y"], [])?
+            assert(heron_close(md[0u64].data[0u64], 3.0f32))
+            let both = onnx_test_operand("both", [3u64], [1.0f32, 1.0f32, 0.0f32])
+            let ad = run_single_node("And", [clone_onnx_tensor(eq[0u64]), both], ["y"], [])?
+            assert(ad[0u64].data.len() == 3u64)
+            assert(heron_close(ad[0u64].data[0u64], 0.0f32) && heron_close(ad[0u64].data[1u64], 1.0f32) && heron_close(ad[0u64].data[2u64], 0.0f32))
+        } catch {
+            _ => { assert(false) }
+        }
+    }
+}
+
 test "onnx GridSample bilinear zeros matches the core sampler" {
     provide { marrow_core.Backend.CpuSimd } {
         try {
