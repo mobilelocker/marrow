@@ -88,21 +88,19 @@ pub fn Context.matmul(mut ctx: Context, a: Tensor, b: Tensor) -> Tensor needs { 
     if k_dim != k_rhs {
         fail MarrowError.ShapeMismatch { detail: "matmul inner dim mismatch: ${k_dim} vs ${k_rhs}" }
     }
-    // A leading batch of 1 is one matrix product. Fold it so the GEMM reads the
-    // resident storage instead of copying both operands into fresh vectors.
+    // A 2D right matrix is shared by every leading row of A. Fold those rows
+    // into one GEMM so a [B, M, K] @ [K, N] product does not launch B tiny products.
     if !a_squeeze && !b_squeeze && am.rank >= 2u8 && bm.rank == 2u8 {
-        let batch_elems: u64 = 1u64
-        for i in 0u64..(am.rank.to_u64() - 2u64) { batch_elems *= am.shape[i] }
-        if batch_elems == 1u64 {
-            let a_c = ctx.contiguous(a)?
-            let b_c = ctx.contiguous(b)?
-            let a2 = ctx.view(a_c, [m_dim, k_dim])?
-            let prod = ctx.mm(a2, b_c)?
-            let out_dims = Vec.with_capacity<u64>(am.rank.to_u64())
-            for i in 0u64..(am.rank.to_u64() - 1u64) { out_dims.push(am.shape[i]) }
-            out_dims.push(n_dim)
-            return ctx.view(prod, out_dims.view_of())?
-        }
+        let rows = m_dim
+        for i in 0u64..(am.rank.to_u64() - 2u64) { rows *= am.shape[i] }
+        let a_c = ctx.contiguous(a)?
+        let b_c = ctx.contiguous(b)?
+        let a2 = ctx.view(a_c, [rows, k_dim])?
+        let prod = ctx.mm(a2, b_c)?
+        let out_dims = Vec.with_capacity<u64>(am.rank.to_u64())
+        for i in 0u64..(am.rank.to_u64() - 1u64) { out_dims.push(am.shape[i]) }
+        out_dims.push(n_dim)
+        return ctx.view(prod, out_dims.view_of())?
     }
     let a_batch_rk = a_rk - 2u8
     let b_batch_rk = b_rk - 2u8
