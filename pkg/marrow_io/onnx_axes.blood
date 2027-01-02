@@ -190,6 +190,36 @@ fn onnx_change_rank(x: view OnnxTensor, axes: [i64], insert: bool, specified: bo
     onnx_change_rank_dims(x.dims.view_of(), axes, insert, specified)?
 }
 
+/// Remap strides for Squeeze or Unsqueeze so the result stays a view of the same storage.
+fn onnx_change_rank_strides(
+    ctx: view marrow_core.Context,
+    t: marrow_core.Tensor,
+    axes: [i64],
+    insert: bool,
+    specified: bool,
+) -> (Vec<u64>, Vec<i64>) fails { marrow_core.MarrowError } {
+    let meta = ctx.resolve_meta(t)?
+    let in_dims = Vec.with_capacity<u64>(meta.rank.to_u64())
+    for ax in 0u64..meta.rank.to_u64() { in_dims.push(meta.shape[ax]) }
+    let dims = onnx_change_rank_dims(in_dims.view_of(), axes, insert, specified)?
+    let rank = if insert { in_dims.len() + axes.len() } else { in_dims.len() }
+    let used = onnx_axes_mask(axes, rank)?
+    let strides = Vec.with_capacity<i64>(dims.len())
+    let src = 0u64
+    for i in 0u64..rank {
+        if insert && used[i] {
+            let stride = if src < meta.rank.to_u64() { meta.strides[src] } else { 1i64 }
+            strides.push(stride)
+            continue
+        }
+        let d = in_dims[src]
+        let stride = meta.strides[src]
+        src += 1u64
+        if insert || (!used[i] && (specified || d != 1u64)) { strides.push(stride) }
+    }
+    (move dims, move strides)
+}
+
 fn onnx_reshape_dims(in_dims: [u64], in_numel: u64, requested: [i64], allow_zero: bool) -> Vec<u64> fails { marrow_core.MarrowError } {
     let dims = Vec.new<u64>()
     let infer = requested.len()

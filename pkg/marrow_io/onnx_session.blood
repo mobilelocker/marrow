@@ -722,8 +722,23 @@ fn onnx_sess_run_graph(
                     onnx_change_rank_dims(in_dims.view_of(), axes.view_of(), op == "Unsqueeze", supplied || !axes.is_empty())?
                 }
                 if new_dims.len() <= 8u64 {
-                    let tc = sess.ctx.contiguous(tx)?
-                    let ty = sess.ctx.view(tc, new_dims.view_of())?
+                    let ty = if sess.target == marrow_core.Device.Cpu && (op == "Squeeze" || op == "Unsqueeze") {
+                        let supplied = node.inputs.len() > 1u64 && !node.inputs[1u64].is_empty()
+                        let axes = if supplied { onnx_sess_vector_synced(mut sess, mut env, dev_env, on_dev, prog, inputs, node, 1u64)? } else { attr_ints(node, "axes") }
+                        let (_dims, strides) = onnx_change_rank_strides(sess.ctx, tx, axes.view_of(), op == "Unsqueeze", supplied || !axes.is_empty())?
+                        sess.ctx.view_with_layout(tx, new_dims.view_of(), strides.view_of())?
+                    } else if sess.target == marrow_core.Device.Cpu {
+                        let xm2 = sess.ctx.resolve_meta(tx)?
+                        if marrow_core.is_contiguous(xm2.shape, xm2.strides, xm2.rank) {
+                            sess.ctx.view(tx, new_dims.view_of())?
+                        } else {
+                            let tc = sess.ctx.contiguous(tx)?
+                            sess.ctx.view(tc, new_dims.view_of())?
+                        }
+                    } else {
+                        let tc = sess.ctx.contiguous(tx)?
+                        sess.ctx.view(tc, new_dims.view_of())?
+                    }
                     dev_env.insert(out_name.clone(), ty)
                     on_dev.insert(out_name, true)
                 } else {
