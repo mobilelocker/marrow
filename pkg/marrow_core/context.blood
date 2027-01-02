@@ -83,6 +83,8 @@ pub struct Context {
     pub conv_cols: Vec<f32> = Vec.new<f32>()
     /// 1x1 convolution weights packed into 6-row panels, keyed by weight storage.
     pub conv1x1_packed: Map<u64, Vec<f32>> = Map.new<u64, Vec<f32>>()
+    /// Number of 1x1 weight panels packed on this context.
+    pub conv1x1_packs: u64 = 0u64
 }
 
 pub fn mix_ctx_id(seed: u64, salt: u64) -> u64 {
@@ -157,6 +159,7 @@ pub fn Context.new(seed: u64, meta_cap: u64, storage_cap: u64, tape_cap: u64) ->
         ctx_id: mix_ctx_id(seed, meta_cap ^ (storage_cap << 17u64) ^ (tape_cap << 33u64)),
         conv_cols: Vec.new<f32>(),
         conv1x1_packed: Map.new<u64, Vec<f32>>(),
+        conv1x1_packs: 0u64,
     }
 }
 

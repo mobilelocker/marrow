@@ -671,6 +671,7 @@ pub fn Context.cache_conv1x1_weights(mut ctx: Context, weight: Tensor) -> () fai
     if data.len() != c_out * c_in { return () }
     let packed = cpu_pack_conv1x1_f32(data.view_of(), c_out, c_in)
     ctx.conv1x1_packed.insert(key, move packed)
+    ctx.conv1x1_packs += 1u64
 }
 
 pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Option<Tensor>, stride_h: i64, stride_w: i64, pad_h: i64, pad_w: i64, dil_h: i64, dil_w: i64, groups: i64) -> Tensor needs { Backend } fails { MarrowError } {

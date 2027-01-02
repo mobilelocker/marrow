@@ -57,6 +57,35 @@ fn onnx_dev_indices(
     onnx_dev_i64_tensor(mut ctx, iv.view_of(), src.dims.view_of(), target)?
 }
 
+fn onnx_normalize_gather_indices(
+    mut ctx: marrow_core.Context,
+    data: marrow_core.Tensor,
+    axis: u64,
+    idx: marrow_core.Tensor,
+    target: marrow_core.Device,
+) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let dm = ctx.resolve_meta(data)?
+    let dim = dm.shape[axis].to_i64()
+    let host = ctx.to_host(idx)?
+    let vals = ctx.to_i64_vec(host)?
+    let meta = ctx.resolve_meta(idx)?
+    let changed = false
+    let out = Vec.with_capacity<i64>(vals.len())
+    for i in 0u64..vals.len() {
+        let v = vals[i]
+        if v < 0i64 {
+            out.push(v + dim)
+            changed = true
+        } else {
+            out.push(v)
+        }
+    }
+    if !changed { return idx }
+    let dims = Vec.new<u64>()
+    for ax in 0u64..meta.rank.to_u64() { dims.push(meta.shape[ax]) }
+    onnx_dev_i64_tensor(mut ctx, out.view_of(), dims.view_of(), target)?
+}
+
 fn onnx_gpu_decode_node(
     mut ctx: marrow_core.Context,
     prog: view OnnxProgram,
@@ -93,8 +122,7 @@ fn onnx_gpu_decode_node(
         let (vals, idxs) = ctx.topk(tx, kv[0u64].to_u64(), axis.to_i64(), largest, true)?
         onnx_dev_publish(mut dev_env, mut on_dev, out_name, vals)
         if node.outputs.len() >= 2u64 && !node.outputs[1u64].is_empty() {
-            let idx_f = ctx.to_dtype(idxs, marrow_core.DType.F32)?
-            onnx_dev_publish(mut dev_env, mut on_dev, node.outputs[1u64].clone(), idx_f)
+            onnx_dev_publish(mut dev_env, mut on_dev, node.outputs[1u64].clone(), idxs)
         }
         return true
     }
@@ -131,9 +159,10 @@ fn onnx_gpu_decode_node(
     }
     if op == "Gather" || op == "GatherElements" {
         let tx = onnx_ensure_dev(mut ctx, prog, inputs, env, mut dev_env, mut on_dev, node.inputs[0u64].clone(), target)?
-        let idx = onnx_dev_indices(mut ctx, prog, inputs, env, dev_env, on_dev, node.inputs[1u64].clone(), target)?
+        let raw_idx = onnx_dev_indices(mut ctx, prog, inputs, env, dev_env, on_dev, node.inputs[1u64].clone(), target)?
         let rank = ctx.resolve_meta(tx)?.rank.to_u64()
         let axis = onnx_axis(attr_i(node, "axis", 0i64), rank)?
+        let idx = onnx_normalize_gather_indices(mut ctx, tx, axis, raw_idx, target)?
         let idx_rank = ctx.resolve_meta(idx)?.rank
         let ty = if op == "GatherElements" || idx_rank.to_u64() == rank {
             ctx.gather(tx, axis.to_i64(), idx)?

@@ -31,7 +31,7 @@ The graph needs these operators that marrow did not previously run: `GridSample`
 
 1. Decode the page to packed RGB. Width and height are pixels. Pass DPI through for the serve contract. Heron itself does not use DPI.
 2. Load `model.onnx` with `marrow_io.load_onnx_bytes`.
-3. Call `marrow_vision.heron_run_page` on CPU. For CUDA serving, call `heron_prepare_device` once, then `heron_run_page_session` for each page, then `OnnxDeviceSession.close`. `heron_run_page_device` is the one-shot path and uploads weights for that call.
+3. Call `marrow_vision.heron_run_page` for a one-shot CPU page. For serving on CPU or CUDA, call `heron_prepare_device` once, then `heron_run_page_session` for each page, then `OnnxDeviceSession.close`. The session packs 1x1 weights once. `load_onnx_bytes` folds BatchNormalization and constant affine Mul/Add once at load. `heron_run_page_device` is the one-shot GPU path.
 4. Read `HeronPageResult.detections` for score-thresholded boxes and `HeronPageResult.clusters` for docling-style clusters.
 
 CLI form:
