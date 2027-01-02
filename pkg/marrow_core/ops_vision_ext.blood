@@ -320,6 +320,16 @@ pub fn Context.convolution(
         let ow = out[3]
         let c_in_g = c_in / g_u
         let c_out_g = c_out / g_u
+        if g_u == 1u64 && kh == 2u64 && kw == 2u64 && sh_i == 2i64 && sw_i == 2i64 && ph_i == 0i64 && pw_i == 0i64 && dh_i == 1i64 && dw_i == 1i64 && oph_i == 0i64 && opw_i == 0i64 {
+            let (fast_out, fast_bucket) = ctx.pop_f32_buf(batch * c_out * oh * ow)
+            cpu_conv_transpose2d_s2k2_f32(iv.view_of(), wv.view_of(), bv.view_of(), mut fast_out.view_of_mut(), batch, c_in, ih, iw, c_out)
+            let out_sh = zero_shape()
+            out_sh[0u64] = batch
+            out_sh[1u64] = c_out
+            out_sh[2u64] = oh
+            out_sh[3u64] = ow
+            return ctx.register_f32_tensor(move fast_out, fast_bucket, out_sh, 4u8, false)
+        }
         let (out_data, bucket) = ctx.pop_f32_buf(batch * c_out * oh * ow)
         for n in 0u64..batch {
             for oc in 0u64..c_out {
