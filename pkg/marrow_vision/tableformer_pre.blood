@@ -81,47 +81,217 @@ pub fn resize_linear_f32(img: [f32], src_w: u64, src_h: u64, dst_w: u64, dst_h: 
     out
 }
 
-/// Area downsample used for the page height-1024 step. Falls back to linear when not shrinking.
-pub fn resize_area_u8(rgb: [u8], src_w: u64, src_h: u64, dst_w: u64, dst_h: u64) -> Vec<f32> {
-    let out = Vec.with_capacity<f32>(dst_w * dst_h * 3u64)
-    let sx = src_w.to_f32() / dst_w.to_f32()
-    let sy = src_h.to_f32() / dst_h.to_f32()
-    for dy in 0u64..dst_h {
-        let y0 = dy.to_f32() * sy
-        let y1 = (dy + 1u64).to_f32() * sy
-        let iy0 = std.f32.floor(y0).to_u64()
-        let iy1 = std.f32.ceil(y1).to_u64()
-        for dx in 0u64..dst_w {
-            let x0 = dx.to_f32() * sx
-            let x1 = (dx + 1u64).to_f32() * sx
-            let ix0 = std.f32.floor(x0).to_u64()
-            let ix1 = std.f32.ceil(x1).to_u64()
-            for c in 0u64..3u64 {
-                let acc = 0.0f32
-                let wsum = 0.0f32
-                for iy in iy0..iy1 {
-                    if iy >= src_h { break }
-                    let ya = if iy.to_f32() > y0 { iy.to_f32() } else { y0 }
-                    let yb_lim = (iy + 1u64).to_f32()
-                    let yb = if yb_lim < y1 { yb_lim } else { y1 }
-                    let wy = yb - ya
-                    if wy <= 0.0f32 { continue }
-                    for ix in ix0..ix1 {
-                        if ix >= src_w { break }
-                        let xa = if ix.to_f32() > x0 { ix.to_f32() } else { x0 }
-                        let xb_lim = (ix + 1u64).to_f32()
-                        let xb = if xb_lim < x1 { xb_lim } else { x1 }
-                        let wx = xb - xa
-                        if wx <= 0.0f32 { continue }
-                        let w = wx * wy
-                        acc = acc + rgb[(iy * src_w + ix) * 3u64 + c].to_f32() * w
-                        wsum = wsum + w
-                    }
-                }
-                out.push(if wsum > 0.0f32 { acc / wsum } else { 0.0f32 })
-            }
+fn sat_u8_even(v: f32) -> u8 {
+    let r = std.f32.round_ties_even(v).to_i64()
+    if r < 0i64 { 0u8 } else { if r > 255i64 { 255u8 } else { r.to_u8() } }
+}
+
+fn sat_u8_half_up(v: f32) -> u8 {
+    let r = std.f32.floor(v + 0.5f32).to_i64()
+    if r < 0i64 { 0u8 } else { if r > 255i64 { 255u8 } else { r.to_u8() } }
+}
+
+fn cv_round_i(v: f64) -> i64 {
+    std.f64.round_ties_even(v).to_i64()
+}
+
+fn area_tabs(ssize: u64, dsize: u64, scale: f64) -> (Vec<i64>, Vec<i64>, Vec<f32>) {
+    let di = Vec.with_capacity<i64>(ssize * 2u64)
+    let si = Vec.with_capacity<i64>(ssize * 2u64)
+    let alpha = Vec.with_capacity<f32>(ssize * 2u64)
+    for dx in 0u64..dsize {
+        let fsx1 = dx.to_f64() * scale
+        let fsx2 = fsx1 + scale
+        let cell = if scale < ssize.to_f64() - fsx1 { scale } else { ssize.to_f64() - fsx1 }
+        let sx1 = std.f64.ceil(fsx1).to_i64()
+        let sx2 = std.f64.floor(fsx2).to_i64()
+        let sx2c = if sx2 > ssize.to_i64() - 1i64 { ssize.to_i64() - 1i64 } else { sx2 }
+        let sx1c = if sx1 > sx2c { sx2c } else { sx1 }
+        if sx1c.to_f64() - fsx1 > 0.001f64 {
+            di.push(dx.to_i64())
+            si.push(sx1c - 1i64)
+            alpha.push(((sx1c.to_f64() - fsx1) / cell).to_f32())
+        }
+        let sx = sx1c
+        while sx < sx2c {
+            di.push(dx.to_i64())
+            si.push(sx)
+            alpha.push((1.0f64 / cell).to_f32())
+            sx = sx + 1i64
+        }
+        if fsx2 - sx2c.to_f64() > 0.001f64 {
+            let frac = fsx2 - sx2c.to_f64()
+            let clipped = if frac < 1.0f64 { frac } else { 1.0f64 }
+            let use_w = if clipped < cell { clipped } else { cell }
+            di.push(dx.to_i64())
+            si.push(sx2c)
+            alpha.push((use_w / cell).to_f32())
         }
     }
+    (di, si, alpha)
+}
+
+fn resize_area_down_u8(rgb: [u8], src_w: u64, src_h: u64, dst_w: u64, dst_h: u64, scale_x: f64, scale_y: f64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(dst_w * dst_h * 3u64)
+    let iscale_x = cv_round_i(scale_x)
+    let iscale_y = cv_round_i(scale_y)
+    let fast = std.f64.abs(scale_x - iscale_x.to_f64()) < 0.0000000000000002220446049250313f64 && std.f64.abs(scale_y - iscale_y.to_f64()) < 0.0000000000000002220446049250313f64
+    if fast {
+        let scale = (1.0f64 / (iscale_x * iscale_y).to_f64()).to_f32()
+        for dy in 0u64..dst_h {
+            for dx in 0u64..dst_w {
+                for c in 0u64..3u64 {
+                    let sum = 0i64
+                    for yy in 0i64..iscale_y {
+                        for xx in 0i64..iscale_x {
+                            let sy = dy.to_i64() * iscale_y + yy
+                            let sx = dx.to_i64() * iscale_x + xx
+                            if sy < src_h.to_i64() && sx < src_w.to_i64() {
+                                sum = sum + rgb[(sy.to_u64() * src_w + sx.to_u64()) * 3u64 + c].to_i64()
+                            }
+                        }
+                    }
+                    out.push(sat_u8_half_up(sum.to_f32() * scale))
+                }
+            }
+        }
+        return out
+    }
+    let (xdi, xsi, xalpha) = area_tabs(src_w, dst_w, scale_x)
+    let (ydi, ysi, yalpha) = area_tabs(src_h, dst_h, scale_y)
+    let width = dst_w * 3u64
+    let sumv = Vec.with_capacity<f32>(width)
+    for _i in 0u64..width { sumv.push(0.0f32) }
+    let prev = ydi[0u64]
+    for j in 0u64..ydi.len() {
+        let dy = ydi[j]
+        let sy = ysi[j]
+        let beta = yalpha[j]
+        let buf = Vec.with_capacity<f32>(width)
+        for _i in 0u64..width { buf.push(0.0f32) }
+        for k in 0u64..xdi.len() {
+            let dx = xdi[k]
+            let sx = xsi[k]
+            let a = xalpha[k]
+            for c in 0u64..3u64 {
+                let idx = dx.to_u64() * 3u64 + c
+                buf[idx] = buf[idx] + rgb[(sy.to_u64() * src_w + sx.to_u64()) * 3u64 + c].to_f32() * a
+            }
+        }
+        if dy != prev {
+            for i in 0u64..width {
+                out.push(sat_u8_even(sumv[i]))
+            }
+            for i in 0u64..width { sumv[i] = buf[i] * beta }
+            prev = dy
+        } else {
+            for i in 0u64..width { sumv[i] = sumv[i] + buf[i] * beta }
+        }
+    }
+    for i in 0u64..width { out.push(sat_u8_even(sumv[i])) }
+    out
+}
+
+fn resize_area_up_u8(rgb: [u8], src_w: u64, src_h: u64, dst_w: u64, dst_h: u64, scale_x: f64, scale_y: f64) -> Vec<u8> {
+    let inv_x = dst_w.to_f64() / src_w.to_f64()
+    let inv_y = dst_h.to_f64() / src_h.to_f64()
+    let xofs = Vec.with_capacity<i64>(dst_w * 3u64)
+    let alpha = Vec.with_capacity<i32>(dst_w * 6u64)
+    let xmin = 0i64
+    let xmax = dst_w.to_i64()
+    for dx in 0u64..dst_w {
+        let sx = std.f64.floor(dx.to_f64() * scale_x).to_i64()
+        let fx = ((dx + 1u64).to_f64() - (sx + 1i64).to_f64() * inv_x).to_f32()
+        let fx = if fx <= 0.0f32 { 0.0f32 } else { fx - std.f32.floor(fx) }
+        if sx < 0i64 {
+            xmin = dx.to_i64() + 1i64
+            fx = 0.0f32
+            sx = 0i64
+        }
+        if sx + 1i64 >= src_w.to_i64() {
+            if dx.to_i64() < xmax { xmax = dx.to_i64() }
+            if sx >= src_w.to_i64() - 1i64 {
+                fx = 0.0f32
+                sx = src_w.to_i64() - 1i64
+            }
+        }
+        for c in 0u64..3u64 { xofs.push(sx * 3i64 + c.to_i64()) }
+        let a0 = cv_round_i(((1.0f32 - fx) * 2048.0f32).to_f64()).to_i32()
+        let a1 = cv_round_i((fx * 2048.0f32).to_f64()).to_i32()
+        for _c in 0u64..3u64 {
+            alpha.push(a0)
+            alpha.push(a1)
+        }
+    }
+    let out = Vec.with_capacity<u8>(dst_w * dst_h * 3u64)
+    let width = dst_w * 3u64
+    for dy in 0u64..dst_h {
+        let sy = std.f64.floor(dy.to_f64() * scale_y).to_i64()
+        let fy = ((dy + 1u64).to_f64() - (sy + 1i64).to_f64() * inv_y).to_f32()
+        let fy = if fy <= 0.0f32 { 0.0f32 } else { fy - std.f32.floor(fy) }
+        if sy < 0i64 {
+            fy = 0.0f32
+            sy = 0i64
+        }
+        if sy >= src_h.to_i64() - 1i64 {
+            fy = 0.0f32
+            sy = src_h.to_i64() - 1i64
+        }
+        let b0 = cv_round_i(((1.0f32 - fy) * 2048.0f32).to_f64()).to_i32()
+        let b1 = cv_round_i((fy * 2048.0f32).to_f64()).to_i32()
+        let row0 = Vec.with_capacity<i32>(width)
+        let row1 = Vec.with_capacity<i32>(width)
+        let sy1 = if sy + 1i64 < src_h.to_i64() { sy + 1i64 } else { src_h.to_i64() - 1i64 }
+        for x in 0u64..width {
+            let sx = xofs[x]
+            let a0 = alpha[x * 2u64]
+            let a1 = alpha[x * 2u64 + 1u64]
+            let p0 = rgb[sy.to_u64() * src_w * 3u64 + sx.to_u64()].to_i32()
+            let p1 = if x < xmin.to_u64() * 3u64 || x >= xmax.to_u64() * 3u64 {
+                p0
+            } else {
+                rgb[sy.to_u64() * src_w * 3u64 + sx.to_u64() + 3u64].to_i32()
+            }
+            let q0 = rgb[sy1.to_u64() * src_w * 3u64 + sx.to_u64()].to_i32()
+            let q1 = if x < xmin.to_u64() * 3u64 || x >= xmax.to_u64() * 3u64 {
+                q0
+            } else {
+                rgb[sy1.to_u64() * src_w * 3u64 + sx.to_u64() + 3u64].to_i32()
+            }
+            if x < xmin.to_u64() * 3u64 || x >= xmax.to_u64() * 3u64 {
+                row0.push(p0 * 2048i32)
+                row1.push(q0 * 2048i32)
+            } else {
+                row0.push(p0 * a0 + p1 * a1)
+                row1.push(q0 * a0 + q1 * a1)
+            }
+        }
+        for x in 0u64..width {
+            let v = (((b0 * (row0[x] >> 4i32)) >> 16i32) + ((b1 * (row1[x] >> 4i32)) >> 16i32) + 2i32) >> 2i32
+            out.push(if v < 0i32 { 0u8 } else { if v > 255i32 { 255u8 } else { v.to_u8() } })
+        }
+    }
+    out
+}
+
+/// OpenCV INTER_AREA resize of packed RGB u8. Downscale uses the area kernel.
+/// Upscale uses the bilinear coefficients OpenCV selects for INTER_AREA.
+pub fn resize_area_u8(rgb: [u8], src_w: u64, src_h: u64, dst_w: u64, dst_h: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(dst_w * dst_h * 3u64)
+    if src_w == 0u64 || src_h == 0u64 || dst_w == 0u64 || dst_h == 0u64 {
+        return out
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return u8_to_f32(rgb)
+    }
+    let scale_x = src_w.to_f64() / dst_w.to_f64()
+    let scale_y = src_h.to_f64() / dst_h.to_f64()
+    let bytes = if scale_x >= 1.0f64 && scale_y >= 1.0f64 {
+        resize_area_down_u8(rgb, src_w, src_h, dst_w, dst_h, scale_x, scale_y)
+    } else {
+        resize_area_up_u8(rgb, src_w, src_h, dst_w, dst_h, scale_x, scale_y)
+    }
+    for i in 0u64..bytes.len() { out.push(bytes[i].to_f32()) }
     out
 }
 

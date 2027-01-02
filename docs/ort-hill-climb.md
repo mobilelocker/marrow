@@ -26,6 +26,7 @@ Parity gate: detection maps, classification scores and recognition logits must s
 | Change | det 1888x736 t4 ms | rec 8 t4 ms | det ratio to ORT | rec ratio to ORT | Status |
 | --- | ---: | ---: | ---: | ---: | --- |
 | baseline | 3997.096 | 2158.886 | 25.461 | 15.653 | kept |
+| fold Conv BatchNormalization and constant affine Mul/Add | 3203.199 | 1346.193 | 19.493 | 10.203 | kept |
 
 Baseline parity passed on all cases. Detection max abs stayed under `4e-4`. Recognition logits stayed under `6e-6`, and decoded text matched ONNX Runtime.
 

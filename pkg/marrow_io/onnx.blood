@@ -513,7 +513,7 @@ pub fn load_onnx_bytes(bytes: [u8]) -> OnnxProgram fails { marrow_core.MarrowErr
             }
         }
     }
-    prog
+    onnx_optimize_program(move prog)
 }
 
 fn onnx_gelu_tanh(node: view OnnxNode) -> bool fails { marrow_core.MarrowError } {
