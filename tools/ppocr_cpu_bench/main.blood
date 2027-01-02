@@ -51,7 +51,7 @@ fn run_model(model_path: str, input_paths: [str], out_path: str, out_dir: str, p
         inputs.push(move loaded)
     }
     let t0 = std.perf.now_ns()
-    let (outs, times) = marrow_io.run_onnx_f32_profile(prog, inputs.view_of()) catch {
+    let (outs, times, node_ms) = marrow_io.run_onnx_f32_profile_nodes(prog, inputs.view_of()) catch {
         err => {
             std.sys.Stdio.write_out("ppocr_cpu_bench run failed ${std.text.show(err)}\n") catch { _ => {} }
             return 1u8
@@ -73,6 +73,12 @@ fn run_model(model_path: str, input_paths: [str], out_path: str, out_dir: str, p
             let row_ms = ""
             std.text.push_f64(mut row_ms, times[i].ms, 3u8)
             std.sys.Stdio.write_out("op ${times[i].op} calls=${times[i].calls} ms=${row_ms}\n") catch { _ => {} }
+        }
+        for ni in 0u64..node_ms.len() {
+            let row_ms = ""
+            std.text.push_f64(mut row_ms, node_ms[ni], 3u8)
+            let op = if ni < prog.nodes.len() { prog.nodes[ni].op_type.clone() } else { "" }
+            std.sys.Stdio.write_out("node ${ni} ${op} ms=${row_ms}\n") catch { _ => {} }
         }
     }
     if !out_path.is_empty() && outs.len() > 0u64 {
