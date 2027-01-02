@@ -171,6 +171,25 @@ test "CpuMt depthwise and grouped conv match CpuSimd" {
         assert(std.f32.abs(mt3[i] - simd3[i]) < 1.0e-5f32)
     }
 
+    let h_wide = 130u64
+    let w_wide = 130u64
+    let x_wide = mt_fill(4u64 * h_wide * w_wide, 0.06f32)
+    let w_wide_k = mt_fill(6u64 * 4u64 * 9u64, 0.04f32)
+    let b_wide = mt_fill(6u64, 0.03f32)
+    let cfg_wide = [1i64, 4i64, 130i64, 130i64, 6i64, 3i64, 3i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64]
+    let out_wide = 6u64 * h_wide * w_wide
+    let simd_wide = Vec.filled<f32>(out_wide, 0.0f32)
+    let mt_wide = Vec.filled<f32>(out_wide, 0.0f32)
+    provide { marrow_core.Backend.CpuSimd } {
+        marrow_core.Backend.conv2d_f32(x_wide.view_of(), w_wide_k.view_of(), b_wide.view_of(), cfg_wide, mut simd_wide.view_of_mut())
+    }
+    provide { std.tasks.PoolTasks, CpuMt } {
+        marrow_core.Backend.conv2d_f32(x_wide.view_of(), w_wide_k.view_of(), b_wide.view_of(), cfg_wide, mut mt_wide.view_of_mut())
+    }
+    for i in 0u64..out_wide {
+        assert(std.f32.abs(mt_wide[i] - simd_wide[i]) < 1.0e-5f32)
+    }
+
     let hs = 18u64
     let ws = 21u64
     let xs = mt_fill(3u64 * hs * ws, 0.05f32)

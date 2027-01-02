@@ -1134,6 +1134,74 @@ fn conv3x3_panel(
                 if left < 0i64 || left + 7i64 >= w_in.to_i64() { mut_interior = false }
                 kx_check += 1u64
             }
+            let wide_interior = ow_tile + 16u64 <= w_out
+            let kx_wide = 0u64
+            while wide_interior && kx_wide < 3u64 {
+                let left = ow_tile.to_i64() - pad_w + kx_wide.to_i64()
+                if left < 0i64 || left + 15i64 >= w_in.to_i64() { wide_interior = false }
+                kx_wide += 1u64
+            }
+            if wide_interior && oc_n == 6u64 {
+                let b0 = if has_bias { bias[oc0] } else { 0.0f32 }
+                let b1 = if has_bias { bias[oc0 + 1u64] } else { 0.0f32 }
+                let b2 = if has_bias { bias[oc0 + 2u64] } else { 0.0f32 }
+                let b3 = if has_bias { bias[oc0 + 3u64] } else { 0.0f32 }
+                let b4 = if has_bias { bias[oc0 + 4u64] } else { 0.0f32 }
+                let b5 = if has_bias { bias[oc0 + 5u64] } else { 0.0f32 }
+                let a00 = std.simd.f32x8.splat(b0)
+                let a01 = std.simd.f32x8.splat(b0)
+                let a10 = std.simd.f32x8.splat(b1)
+                let a11 = std.simd.f32x8.splat(b1)
+                let a20 = std.simd.f32x8.splat(b2)
+                let a21 = std.simd.f32x8.splat(b2)
+                let a30 = std.simd.f32x8.splat(b3)
+                let a31 = std.simd.f32x8.splat(b3)
+                let a40 = std.simd.f32x8.splat(b4)
+                let a41 = std.simd.f32x8.splat(b4)
+                let a50 = std.simd.f32x8.splat(b5)
+                let a51 = std.simd.f32x8.splat(b5)
+                for ic in 0u64..c_in {
+                    let in_base = ((batch * c_in + ic) * h_in) * w_in
+                    for ky in 0u64..3u64 {
+                        let ih = oh.to_i64() - pad_h + ky.to_i64()
+                        if ih < 0i64 || ih >= h_in.to_i64() { continue }
+                        let in_row = in_base + ih.to_u64() * w_in
+                        for kx in 0u64..3u64 {
+                            let iw = ow_tile.to_i64() - pad_w + kx.to_i64()
+                            let iv0 = std.simd.f32x8.load_slice(input, in_row + iw.to_u64())
+                            let iv1 = std.simd.f32x8.load_slice(input, in_row + iw.to_u64() + 8u64)
+                            let wbase = (oc0 * c_in + ic) * 9u64 + ky * 3u64 + kx
+                            let stride = c_in * 9u64
+                            a00 = std.simd.f32x8.fma(iv0, std.simd.f32x8.splat(weight[wbase]), a00)
+                            a01 = std.simd.f32x8.fma(iv1, std.simd.f32x8.splat(weight[wbase]), a01)
+                            a10 = std.simd.f32x8.fma(iv0, std.simd.f32x8.splat(weight[wbase + stride]), a10)
+                            a11 = std.simd.f32x8.fma(iv1, std.simd.f32x8.splat(weight[wbase + stride]), a11)
+                            a20 = std.simd.f32x8.fma(iv0, std.simd.f32x8.splat(weight[wbase + 2u64 * stride]), a20)
+                            a21 = std.simd.f32x8.fma(iv1, std.simd.f32x8.splat(weight[wbase + 2u64 * stride]), a21)
+                            a30 = std.simd.f32x8.fma(iv0, std.simd.f32x8.splat(weight[wbase + 3u64 * stride]), a30)
+                            a31 = std.simd.f32x8.fma(iv1, std.simd.f32x8.splat(weight[wbase + 3u64 * stride]), a31)
+                            a40 = std.simd.f32x8.fma(iv0, std.simd.f32x8.splat(weight[wbase + 4u64 * stride]), a40)
+                            a41 = std.simd.f32x8.fma(iv1, std.simd.f32x8.splat(weight[wbase + 4u64 * stride]), a41)
+                            a50 = std.simd.f32x8.fma(iv0, std.simd.f32x8.splat(weight[wbase + 5u64 * stride]), a50)
+                            a51 = std.simd.f32x8.fma(iv1, std.simd.f32x8.splat(weight[wbase + 5u64 * stride]), a51)
+                        }
+                    }
+                }
+                std.simd.f32x8.store_slice(a00, mut out, out_c0 * hw_out + oh * w_out + ow_tile)
+                std.simd.f32x8.store_slice(a01, mut out, out_c0 * hw_out + oh * w_out + ow_tile + 8u64)
+                std.simd.f32x8.store_slice(a10, mut out, (out_c0 + 1u64) * hw_out + oh * w_out + ow_tile)
+                std.simd.f32x8.store_slice(a11, mut out, (out_c0 + 1u64) * hw_out + oh * w_out + ow_tile + 8u64)
+                std.simd.f32x8.store_slice(a20, mut out, (out_c0 + 2u64) * hw_out + oh * w_out + ow_tile)
+                std.simd.f32x8.store_slice(a21, mut out, (out_c0 + 2u64) * hw_out + oh * w_out + ow_tile + 8u64)
+                std.simd.f32x8.store_slice(a30, mut out, (out_c0 + 3u64) * hw_out + oh * w_out + ow_tile)
+                std.simd.f32x8.store_slice(a31, mut out, (out_c0 + 3u64) * hw_out + oh * w_out + ow_tile + 8u64)
+                std.simd.f32x8.store_slice(a40, mut out, (out_c0 + 4u64) * hw_out + oh * w_out + ow_tile)
+                std.simd.f32x8.store_slice(a41, mut out, (out_c0 + 4u64) * hw_out + oh * w_out + ow_tile + 8u64)
+                std.simd.f32x8.store_slice(a50, mut out, (out_c0 + 5u64) * hw_out + oh * w_out + ow_tile)
+                std.simd.f32x8.store_slice(a51, mut out, (out_c0 + 5u64) * hw_out + oh * w_out + ow_tile + 8u64)
+                ow_tile += 16u64
+                continue
+            }
             if mut_interior {
                 let a0 = std.simd.f32x8.splat(if has_bias && oc_n > 0u64 { bias[oc0] } else { 0.0f32 })
                 let a1 = std.simd.f32x8.splat(if has_bias && oc_n > 1u64 { bias[oc0 + 1u64] } else { 0.0f32 })
@@ -1259,6 +1327,13 @@ fn conv3x3_mt(
                 oc0 += oc_n
             }
         }
+        return ()
+    }
+    if n == 1u64 && c_out % 6u64 == 0u64 {
+        std.tasks.par_for_chunks_mut(mut out, 6u64 * hw_out, |panel: u64, mut dst: [f32]| {
+            let oc0 = panel * 6u64
+            conv3x3_panel(input, weight, bias, mut dst, c_in, h_in, w_in, c_out, h_out, w_out, pad_h, pad_w, 0u64, oc0, 6u64)
+        })
         return ()
     }
     let ids = Vec.with_capacity<u64>(jobs)
