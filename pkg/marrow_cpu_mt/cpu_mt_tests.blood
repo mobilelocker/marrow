@@ -272,6 +272,29 @@ test "panel parallel 1x1 conv matches a scalar NCHW product" {
     }
 }
 
+test "blocked 1x1 conv matches a scalar NCHW product" {
+    let c_in = 256u64
+    let c_out = 64u64
+    let hw = 4096u64
+    let input = mt_fill(c_in * hw, 0.05f32)
+    let weight = mt_fill(c_out * c_in, 0.04f32)
+    let bias = mt_fill(c_out, 0.02f32)
+    let packed = marrow_core.cpu_pack_conv1x1_f32(weight.view_of(), c_out, c_in)
+    let out = Vec.filled<f32>(c_out * hw, 0.0f32)
+    provide { std.tasks.PoolTasks, CpuMt } {
+        marrow_core.Backend.conv1x1_f32(input.view_of(), packed.view_of(), bias.view_of(), mut out.view_of_mut(), c_in, c_out, hw)
+    }
+    for oc in 0u64..c_out {
+        for j in 0u64..hw {
+            let expect = bias[oc]
+            for ic in 0u64..c_in {
+                expect = expect + weight[oc * c_in + ic] * input[ic * hw + j]
+            }
+            assert(std.f32.abs(out[oc * hw + j] - expect) < 1.0e-3f32)
+        }
+    }
+}
+
 test "packed 1x1 conv matches a scalar NCHW product" {
     let c_in = 5u64
     let c_out = 7u64

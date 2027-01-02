@@ -879,9 +879,217 @@ fn compute_dwconv_plane_into(
     }
 }
 
+/// Restore row-major `W[c_out, c_in]` from the 6-row 1x1 panels.
+@overflow(wrap)
+fn unpack_conv1x1_weights(packed: [f32], c_out: u64, c_in: u64) -> Vec<f32> {
+    let weight = Vec.with_capacity<f32>(c_out * c_in)
+    for _z in 0u64..(c_out * c_in) { weight.push(0.0f32) }
+    let panels = (c_out + marrow_core.CONV1X1_MR - 1u64) / marrow_core.CONV1X1_MR
+    if packed.len() < panels * c_in * marrow_core.CONV1X1_MR { return weight }
+    for panel in 0u64..panels {
+        for k in 0u64..c_in {
+            for r in 0u64..marrow_core.CONV1X1_MR {
+                let oc = panel * marrow_core.CONV1X1_MR + r
+                if oc < c_out {
+                    weight[oc * c_in + k] = packed[(panel * c_in + k) * marrow_core.CONV1X1_MR + r]
+                }
+            }
+        }
+    }
+    weight
+}
+
+/// Spatial columns kept with one packed B tile inside a 512 KiB budget.
+fn conv1x1_tile_cols(c_in: u64, hw: u64) -> u64 {
+    let budget = 131072u64
+    let cols = if c_in == 0u64 { GEMM_NR } else { budget / c_in }
+    cols = cols - (cols % GEMM_NR)
+    if cols < GEMM_NR { cols = GEMM_NR }
+    if cols > hw { cols = hw }
+    cols
+}
+
+/// Pack NCHW input rows `[k0, k0 + p_len)` and columns `[j0, ...)` into KC by NR panels.
+@overflow(wrap)
+fn pack_1x1_b_panels(
+    input: [f32],
+    hw: u64,
+    k0: u64,
+    p_len: u64,
+    j0: u64,
+    n_panels: u64,
+    mut packed: [f32],
+) {
+    let dst_base = 0u64
+    for jp in 0u64..n_panels {
+        let col0 = j0 + jp * GEMM_NR
+        let rem = if col0 >= hw { 0u64 } else { hw - col0 }
+        let valid_n = if rem < GEMM_NR { rem } else { GEMM_NR }
+        for p in 0u64..p_len {
+            let dst = dst_base + p * GEMM_NR
+            if valid_n == GEMM_NR {
+                let row = (k0 + p) * hw + col0
+                let v0 = std.simd.f32x8.load_slice(input, row)
+                let v1 = std.simd.f32x8.load_slice(input, row + 8u64)
+                std.simd.f32x8.store_slice(v0, mut packed, dst)
+                std.simd.f32x8.store_slice(v1, mut packed, dst + 8u64)
+            } else {
+                for jj in 0u64..valid_n {
+                    packed[dst + jj] = input[(k0 + p) * hw + col0 + jj]
+                }
+                for jj in valid_n..GEMM_NR { packed[dst + jj] = 0.0f32 }
+            }
+        }
+        dst_base += p_len * GEMM_NR
+    }
+}
+
+/// 1x1 as GEMM on one spatial range. `out` is compact `[c_out, j1 - j0]`.
+@overflow(wrap)
+fn conv1x1_blocked_range(
+    input: [f32],
+    weight: [f32],
+    bias: [f32],
+    mut out: [f32],
+    c_in: u64,
+    c_out: u64,
+    hw: u64,
+    j0: u64,
+    j1: u64,
+) {
+    if j0 >= j1 || c_in == 0u64 || c_out == 0u64 { return () }
+    let chunk_n = j1 - j0
+    for oc in 0u64..c_out {
+        for jj in 0u64..chunk_n { out[oc * chunk_n + jj] = 0.0f32 }
+    }
+    let nc = conv1x1_tile_cols(c_in, chunk_n)
+    let max_panels = (nc + GEMM_NR - 1u64) / GEMM_NR
+    let n_kblocks = (c_in + GEMM_KC - 1u64) / GEMM_KC
+    let kb_stride = max_panels * GEMM_KC * GEMM_NR
+    let packed_b = Vec.with_capacity<f32>(n_kblocks * kb_stride)
+    for _z in 0u64..(n_kblocks * kb_stride) { packed_b.push(0.0f32) }
+    let a_panel = Vec.with_capacity<f32>(GEMM_MC * GEMM_KC)
+    for _z in 0u64..(GEMM_MC * GEMM_KC) { a_panel.push(0.0f32) }
+    let tile_j = j0
+    while tile_j < j1 {
+        let tile_end = if tile_j + nc < j1 { tile_j + nc } else { j1 }
+        let tile_n = tile_end - tile_j
+        let n_panels = (tile_n + GEMM_NR - 1u64) / GEMM_NR
+        let kb = 0u64
+        let p0 = 0u64
+        while p0 < c_in {
+            let p_len = if p0 + GEMM_KC < c_in { GEMM_KC } else { c_in - p0 }
+            let base = kb * kb_stride
+            pack_1x1_b_panels(input, hw, p0, p_len, tile_j, n_panels, mut packed_b[base..(base + n_panels * p_len * GEMM_NR)])
+            p0 += GEMM_KC
+            kb += 1u64
+        }
+        let oc0 = 0u64
+        while oc0 < c_out {
+            let mc = if c_out - oc0 < GEMM_MC { c_out - oc0 } else { GEMM_MC }
+            let kb2 = 0u64
+            let k0 = 0u64
+            while k0 < c_in {
+                let p_len = if k0 + GEMM_KC < c_in { GEMM_KC } else { c_in - k0 }
+                for r in 0u64..mc {
+                    let src = (oc0 + r) * c_in + k0
+                    let dst = r * p_len
+                    for p in 0u64..p_len { a_panel[dst + p] = weight[src + p] }
+                }
+                let pb_stride = p_len * GEMM_NR
+                let kb_off = kb2 * kb_stride
+                for jp in 0u64..n_panels {
+                    let local_j = (tile_j - j0) + jp * GEMM_NR
+                    let valid_n = if tile_n - jp * GEMM_NR < GEMM_NR { tile_n - jp * GEMM_NR } else { GEMM_NR }
+                    let pb_off = kb_off + jp * pb_stride
+                    let rr = 0u64
+                    while rr < mc {
+                        let valid_m = if mc - rr < 6u64 { mc - rr } else { 6u64 }
+                        micro_6x16(
+                            a_panel[rr * p_len..(rr * p_len + valid_m * p_len)],
+                            p_len,
+                            packed_b[pb_off..(pb_off + pb_stride)],
+                            p_len,
+                            mut out,
+                            oc0 + rr,
+                            local_j,
+                            chunk_n,
+                            valid_m,
+                            valid_n,
+                            1.0f32,
+                        )
+                        rr += valid_m
+                    }
+                }
+                k0 += GEMM_KC
+                kb2 += 1u64
+            }
+            oc0 += mc
+        }
+        tile_j = tile_end
+    }
+    if bias.len() >= c_out {
+        for oc in 0u64..c_out {
+            let bv = bias[oc]
+            for jj in 0u64..chunk_n {
+                let idx = oc * chunk_n + jj
+                out[idx] = out[idx] + bv
+            }
+        }
+    }
+}
+
+
+@overflow(wrap)
+fn conv1x1_blocked_mt(input: [f32], packed: [f32], bias: [f32], mut out: [f32], c_in: u64, c_out: u64, hw: u64) needs { std.tasks.Tasks } {
+    let workers = std.tasks.Tasks.width()
+    let weight = unpack_conv1x1_weights(packed, c_out, c_in)
+    let n_panels = (hw + GEMM_NR - 1u64) / GEMM_NR
+    if workers <= 1u64 || n_panels <= 1u64 {
+        conv1x1_blocked_range(input, weight.view_of(), bias, mut out, c_in, c_out, hw, 0u64, hw)
+        return ()
+    }
+    let panels_per = if n_panels >= workers * 2u64 { (n_panels + workers - 1u64) / workers } else { 1u64 }
+    let n_chunks = (n_panels + panels_per - 1u64) / panels_per
+    let ids = Vec.with_capacity<u64>(n_chunks)
+    for ci in 0u64..n_chunks { ids.push(ci) }
+    let parts = std.tasks.par_map(ids.view_of(), |ci: u64| {
+        let jp0 = ci * panels_per
+        let jp1 = if jp0 + panels_per < n_panels { jp0 + panels_per } else { n_panels }
+        let j0 = jp0 * GEMM_NR
+        let j1 = if jp1 * GEMM_NR < hw { jp1 * GEMM_NR } else { hw }
+        let chunk_n = if j1 > j0 { j1 - j0 } else { 0u64 }
+        let buf = Vec.with_capacity<f32>(c_out * chunk_n)
+        for _z in 0u64..(c_out * chunk_n) { buf.push(0.0f32) }
+        if chunk_n > 0u64 {
+            conv1x1_blocked_range(input, weight.view_of(), bias, mut buf.view_of_mut(), c_in, c_out, hw, j0, j1)
+        }
+        buf
+    })
+    for ci in 0u64..n_chunks {
+        let jp0 = ci * panels_per
+        let jp1 = if jp0 + panels_per < n_panels { jp0 + panels_per } else { n_panels }
+        let j0 = jp0 * GEMM_NR
+        let j1 = if jp1 * GEMM_NR < hw { jp1 * GEMM_NR } else { hw }
+        let chunk_n = if j1 > j0 { j1 - j0 } else { 0u64 }
+        if chunk_n == 0u64 { continue }
+        if parts.get_view(ci) is .Some(buf) {
+            for oc in 0u64..c_out {
+                for jj in 0u64..chunk_n {
+                    out[oc * hw + j0 + jj] = buf[oc * chunk_n + jj]
+                }
+            }
+        }
+    }
+}
+
 @overflow(wrap)
 pub fn conv1x1_f32_mt(input: [f32], packed: [f32], bias: [f32], mut out: [f32], c_in: u64, c_out: u64, hw: u64) needs { std.tasks.Tasks } {
     if hw == 0u64 || c_in == 0u64 || c_out == 0u64 { return () }
+    if c_in >= 256u64 && c_out >= 64u64 && hw >= 4096u64 {
+        conv1x1_blocked_mt(input, packed, bias, mut out, c_in, c_out, hw)
+        return ()
+    }
     let workers = std.tasks.Tasks.width()
     if workers <= 1u64 || hw < 256u64 {
         marrow_core.cpu_conv1x1_packed_f32(input, packed, bias, mut out, c_in, c_out, hw, 0u64, hw)
