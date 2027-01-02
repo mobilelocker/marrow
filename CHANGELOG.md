@@ -4,6 +4,7 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 ## [Unreleased]
 
+- Keep Heron CPU activations in the ONNX `Context` across `Relu`, `Add`, `Mul`, `MatMul`, `Reshape`, `GridSample`, `Concat`, `Split` and `LayerNormalization`. NCHW channel broadcasts use the backend channel kernel.
 - Broadcast ONNX Mul, Add, Sub and Div with SIMD when either operand is a scalar, including a leading scalar, and when an NCHW tensor meets a per-sample channel scale. Scalar broadcasts split across CPU threads.
 - Fold ONNX BatchNormalization and constant scalar or per-channel Mul/Add into the preceding Conv at load time, and drop Constant and Identity nodes that no longer need to run.
 - Time the real PP-OCRv4 detection, classification and recognition graphs on synthetic pages and crop batches, with ONNX Runtime CPU as the test-only reference.

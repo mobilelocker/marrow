@@ -427,35 +427,48 @@ fn binary_f32_op(mut ctx: Context, a: Tensor, b: Tensor, op_kind: u8) -> Tensor 
                     if same_contig {
                         let a_sl = a_data[a_off..(a_off + numel)]
                         let b_sl = b_data[b_off..(b_off + numel)]
-                        if op_kind == 0u8 {
-                            Backend.add_f32(a_sl, b_sl, mut out_data)
-                        } else if op_kind == 1u8 {
-                            let idx: u64 = 0u64
-                            while idx + 8u64 <= numel {
-                                let av = std.simd.f32x8.load_slice(a_sl, idx)
-                                let bv = std.simd.f32x8.load_slice(b_sl, idx)
-                                std.simd.f32x8.store_slice(std.simd.f32x8.sub(av, bv), mut out_data, idx)
-                                idx += 8u64
+                        Backend.binary_f32(op_kind, a_sl, b_sl, mut out_data)
+                    } else if a_contig && b_contig && out_rank == 4u8 && numel > 0u64 {
+                        let channels = out_shape[1u64]
+                        let hw = out_shape[2u64] * out_shape[3u64]
+                        let batch = out_shape[0u64]
+                        let a_n = compute_numel(a_meta.shape, a_meta.rank)
+                        let b_n = compute_numel(b_meta.shape, b_meta.rank)
+                        let a_channel = a_n == channels && b_n == numel && hw > 0u64 && (
+                            (a_meta.rank == 1u8 && a_meta.shape[0u64] == channels) ||
+                            (a_meta.rank == 2u8 && a_meta.shape[0u64] == channels && a_meta.shape[1u64] == 1u64) ||
+                            (a_meta.rank == 3u8 && a_meta.shape[0u64] == channels && a_meta.shape[1u64] == 1u64 && a_meta.shape[2u64] == 1u64) ||
+                            (a_meta.rank == 4u8 && a_meta.shape[0u64] == 1u64 && a_meta.shape[1u64] == channels && a_meta.shape[2u64] == 1u64 && a_meta.shape[3u64] == 1u64)
+                        )
+                        let b_channel = b_n == channels && a_n == numel && hw > 0u64 && (
+                            (b_meta.rank == 1u8 && b_meta.shape[0u64] == channels) ||
+                            (b_meta.rank == 2u8 && b_meta.shape[0u64] == channels && b_meta.shape[1u64] == 1u64) ||
+                            (b_meta.rank == 3u8 && b_meta.shape[0u64] == channels && b_meta.shape[1u64] == 1u64 && b_meta.shape[2u64] == 1u64) ||
+                            (b_meta.rank == 4u8 && b_meta.shape[0u64] == 1u64 && b_meta.shape[1u64] == channels && b_meta.shape[2u64] == 1u64 && b_meta.shape[3u64] == 1u64)
+                        )
+                        if b_channel {
+                            Backend.channel_f32(op_kind, a_data[a_off..(a_off + numel)], b_data[b_off..(b_off + channels)], mut out_data, batch, channels, hw)
+                        } else if a_channel && (op_kind == 0u8 || op_kind == 2u8) {
+                            Backend.channel_f32(op_kind, b_data[b_off..(b_off + numel)], a_data[a_off..(a_off + channels)], mut out_data, batch, channels, hw)
+                        } else if trail_bcast {
+                            let a_sl = a_data[a_off..(a_off + numel)]
+                            let b_sl = b_data[b_off..(b_off + b_numel)]
+                            let chunks = numel / b_numel
+                            for ch in 0u64..chunks {
+                                let base = ch * b_numel
+                                Backend.binary_f32(op_kind, a_sl[base..(base + b_numel)], b_sl, mut out_data[base..(base + b_numel)])
                             }
-                            while idx < numel { out_data[idx] = a_sl[idx] - b_sl[idx]; idx += 1u64 }
-                        } else if op_kind == 2u8 {
-                            let idx: u64 = 0u64
-                            while idx + 8u64 <= numel {
-                                let av = std.simd.f32x8.load_slice(a_sl, idx)
-                                let bv = std.simd.f32x8.load_slice(b_sl, idx)
-                                std.simd.f32x8.store_slice(std.simd.f32x8.mul(av, bv), mut out_data, idx)
-                                idx += 8u64
-                            }
-                            while idx < numel { out_data[idx] = a_sl[idx] * b_sl[idx]; idx += 1u64 }
                         } else {
-                            let idx: u64 = 0u64
-                            while idx + 8u64 <= numel {
-                                let av = std.simd.f32x8.load_slice(a_sl, idx)
-                                let bv = std.simd.f32x8.load_slice(b_sl, idx)
-                                std.simd.f32x8.store_slice(std.simd.f32x8.div(av, bv), mut out_data, idx)
-                                idx += 8u64
+                            let a_bst = broadcast_strides(a_meta.shape, a_meta.strides, a_meta.rank, out_shape, out_rank)
+                            let b_bst = broadcast_strides(b_meta.shape, b_meta.strides, b_meta.rank, out_shape, out_rank)
+                            for linear in 0u64..numel {
+                                let ai = flat_index(a_meta.storage_offset, out_shape, a_bst, out_rank, linear)
+                                let bi = flat_index(b_meta.storage_offset, out_shape, b_bst, out_rank, linear)
+                                if op_kind == 0u8 { out_data[linear] = a_data[ai] + b_data[bi] }
+                                else if op_kind == 1u8 { out_data[linear] = a_data[ai] - b_data[bi] }
+                                else if op_kind == 2u8 { out_data[linear] = a_data[ai] * b_data[bi] }
+                                else { out_data[linear] = a_data[ai] / b_data[bi] }
                             }
-                            while idx < numel { out_data[idx] = a_sl[idx] / b_sl[idx]; idx += 1u64 }
                         }
                     } else if trail_bcast {
                         let a_sl = a_data[a_off..(a_off + numel)]

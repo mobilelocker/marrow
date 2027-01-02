@@ -1,0 +1,200 @@
+/// Keep hot ONNX CPU activations in the graph `Context` instead of copying them to host tensors.
+namespace marrow_io
+
+fn onnx_cpu_name_integral(
+    env: view Map<str, OnnxTensor>,
+    prog: view OnnxProgram,
+    inputs: [OnnxTensor],
+    resident: view Map<str, bool>,
+    name: str,
+) -> bool {
+    if name.is_empty() || onnx_cpu_resident(resident, name.clone()) { return false }
+    if onnx_lookup(env, prog, inputs, name.clone()) is .Some(t) { return t.integral }
+    false
+}
+
+fn onnx_cpu_view_dims(mut ctx: marrow_core.Context, t: marrow_core.Tensor, dims: [u64]) -> marrow_core.Tensor needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let c = ctx.contiguous(t)?
+    ctx.view(c, dims)?
+}
+
+fn onnx_cpu_eval_resident(
+    prog: view OnnxProgram,
+    inputs: [OnnxTensor],
+    mut env: Map<str, OnnxTensor>,
+    node: view OnnxNode,
+    out_name: str,
+    mut ctx: marrow_core.Context,
+    mut ctx_env: Map<str, marrow_core.Tensor>,
+    mut resident: Map<str, bool>,
+    keep_host: bool,
+) -> bool needs { marrow_core.Backend } fails { marrow_core.MarrowError } {
+    let op = node.op_type.clone()
+    if op == "Relu" || op == "Sigmoid" || op == "Log" || op == "Sign" {
+        let t = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[0u64].clone())?
+        let y = if op == "Relu" { ctx.relu(t)? }
+            else if op == "Sigmoid" { ctx.sigmoid(t)? }
+            else if op == "Log" { ctx.log(t)? }
+            else { ctx.sign(t)? }
+        onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
+        return true
+    }
+    if op == "Add" || op == "Sub" || op == "Mul" || op == "Div" {
+        if node.inputs.len() != 2u64 { return false }
+        if onnx_cpu_name_integral(env, prog, inputs, resident, node.inputs[0u64].clone()) || onnx_cpu_name_integral(env, prog, inputs, resident, node.inputs[1u64].clone()) {
+            return false
+        }
+        let ta = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[0u64].clone())?
+        let tb = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[1u64].clone())?
+        let y = if op == "Add" { ctx.add(ta, tb)? }
+            else if op == "Sub" { ctx.sub(ta, tb)? }
+            else if op == "Mul" { ctx.mul(ta, tb)? }
+            else { ctx.div(ta, tb)? }
+        onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
+        return true
+    }
+    if op == "MatMul" || (op == "Gemm" && attr_i(node, "transA", 0i64) == 0i64 && attr_i(node, "transB", 0i64) == 0i64 && attr_f(node, "alpha", 1.0f32) == 1.0f32) {
+        if node.inputs.len() < 2u64 { return false }
+        let ta = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[0u64].clone())?
+        let tb = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[1u64].clone())?
+        let y0 = ctx.matmul(ta, tb)?
+        let y = y0
+        if op == "Gemm" && node.inputs.len() >= 3u64 && !node.inputs[2u64].is_empty() {
+            let tc = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[2u64].clone())?
+            let beta = attr_f(node, "beta", 1.0f32)
+            let bias = if beta == 1.0f32 { tc } else { ctx.mul_scalar(tc, beta)? }
+            y = ctx.add(y0, bias)?
+        }
+        onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
+        return true
+    }
+    if op == "Reshape" || op == "Flatten" || op == "Squeeze" || op == "Unsqueeze" || op == "Identity" {
+        if onnx_cpu_name_integral(env, prog, inputs, resident, node.inputs[0u64].clone()) { return false }
+        let t = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[0u64].clone())?
+        let in_dims = onnx_cpu_dims(ctx, t)?
+        let numel = onnx_dims_numel(in_dims.view_of())
+        let new_dims = if op == "Identity" {
+            onnx_shape_to_u64(in_dims.view_of())
+        } else if op == "Flatten" {
+            onnx_flatten_dims(in_dims.view_of(), attr_i(node, "axis", 1i64))?
+        } else if op == "Reshape" {
+            if node.inputs.len() < 2u64 { return false }
+            onnx_cpu_sync_name(ctx, mut env, ctx_env, resident, node.inputs[1u64].clone())?
+            let shape = onnx_vector(env, prog, inputs, node, 1u64)?
+            onnx_reshape_dims(in_dims.view_of(), numel, shape.view_of(), attr_i(node, "allowzero", 0i64) != 0i64)?
+        } else {
+            let supplied = node.inputs.len() > 1u64 && !node.inputs[1u64].is_empty()
+            if supplied { onnx_cpu_sync_name(ctx, mut env, ctx_env, resident, node.inputs[1u64].clone())? }
+            let axes = if supplied { onnx_vector(env, prog, inputs, node, 1u64)? } else { attr_ints(node, "axes") }
+            if op == "Unsqueeze" && !supplied && axes.is_empty() {
+                fail marrow_core.MarrowError.InvalidArchive { detail: "ONNX Unsqueeze needs axes" }
+            }
+            onnx_change_rank_dims(in_dims.view_of(), axes.view_of(), op == "Unsqueeze", supplied || !axes.is_empty())?
+        }
+        if new_dims.len() > 8u64 { return false }
+        let y = if op == "Identity" { ctx.alias_tensor(t)? } else { onnx_cpu_view_dims(mut ctx, t, new_dims.view_of())? }
+        onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
+        return true
+    }
+    if op == "GridSample" {
+        let tx = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[0u64].clone())?
+        let tg = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[1u64].clone())?
+        let align = attr_i(node, "align_corners", 0i64) != 0i64
+        let pad = onnx_grid_padding_mode(onnx_text_or(node, "padding_mode", "zeros"))?
+        let mode = onnx_grid_interp_mode(onnx_text_or(node, "mode", "bilinear"))?
+        let y = ctx.grid_sampler_2d_ex(tx, tg, align, pad, mode)?
+        onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
+        return true
+    }
+    if op == "Concat" {
+        let axis_raw = attr_i(node, "axis", 0i64)
+        let parts = Vec.new<marrow_core.Tensor>()
+        for ii in 0u64..node.inputs.len() {
+            if node.inputs[ii].is_empty() { continue }
+            if onnx_cpu_name_integral(env, prog, inputs, resident, node.inputs[ii].clone()) { return false }
+            parts.push(onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[ii].clone())?)
+        }
+        if parts.is_empty() { return false }
+        let rank = onnx_cpu_dims(ctx, parts[0u64])?.len()
+        let axis = onnx_axis(axis_raw, rank)?
+        let y = ctx.cat(parts.view_of(), axis.to_i64())?
+        onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
+        return true
+    }
+    if op == "Split" {
+        if onnx_cpu_name_integral(env, prog, inputs, resident, node.inputs[0u64].clone()) { return false }
+        let t = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[0u64].clone())?
+        let dims = onnx_cpu_dims(ctx, t)?
+        let axis = onnx_axis(attr_i(node, "axis", 0i64), dims.len())?
+        let sizes = Vec.new<u64>()
+        if node.inputs.len() >= 2u64 && !node.inputs[1u64].is_empty() {
+            onnx_cpu_sync_name(ctx, mut env, ctx_env, resident, node.inputs[1u64].clone())?
+            if onnx_lookup_i64(env, prog, inputs, node.inputs[1u64])? is .Some(st) {
+                for i in 0u64..st.len() {
+                    if st[i] < 0i64 { fail marrow_core.MarrowError.ShapeMismatch { detail: "ONNX Split negative size" } }
+                    sizes.push(st[i].to_u64())
+                }
+            }
+        }
+        if sizes.is_empty() {
+            let s_attr = attr_ints(node, "split")
+            for i in 0u64..s_attr.len() { sizes.push(s_attr[i].to_u64()) }
+        }
+        if sizes.is_empty() {
+            let n_out = node.outputs.len()
+            let dim_sz = dims[axis]
+            let base = dim_sz / n_out
+            let rem = dim_sz % n_out
+            for i in 0u64..n_out { sizes.push(base + if i < rem { 1u64 } else { 0u64 }) }
+        }
+        let parts = ctx.split_with_sizes(t, sizes.view_of(), axis.to_i64())?
+        for k in 0u64..parts.len() {
+            if k < node.outputs.len() && !node.outputs[k].is_empty() {
+                onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, node.outputs[k].clone(), parts[k], keep_host)?
+            }
+        }
+        return true
+    }
+    if op == "LayerNormalization" || op == "RMSNormalization" {
+        let t = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[0u64].clone())?
+        let dims = onnx_cpu_dims(ctx, t)?
+        let axis = onnx_axis(attr_i(node, "axis", -1i64), dims.len())?
+        if axis + 1u64 != dims.len() { return false }
+        let cols = dims[dims.len() - 1u64]
+        let weight: Option<marrow_core.Tensor> = if node.inputs.len() >= 2u64 && !node.inputs[1u64].is_empty() {
+            let wt = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[1u64].clone())?
+            if onnx_dims_numel(onnx_cpu_dims(ctx, wt)?.view_of()) != cols { return false }
+            .Some(wt)
+        } else { .None }
+        let bias: Option<marrow_core.Tensor> = if node.inputs.len() >= 3u64 && !node.inputs[2u64].is_empty() {
+            let bt = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[2u64].clone())?
+            if onnx_dims_numel(onnx_cpu_dims(ctx, bt)?.view_of()) != cols { return false }
+            .Some(bt)
+        } else { .None }
+        let eps = attr_f(node, "epsilon", 1.0e-5f32)
+        let y = if op == "RMSNormalization" { ctx.rms_norm(t, weight, eps)? } else { ctx.layer_norm(t, weight, bias, eps)? }
+        onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
+        return true
+    }
+    if op == "Clip" {
+        let t = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[0u64].clone())?
+        let lo = attr_f(node, "min", -3.4028235e38f32)
+        let hi = attr_f(node, "max", 3.4028235e38f32)
+        if node.inputs.len() >= 2u64 && !node.inputs[1u64].is_empty() {
+            let lt = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[1u64].clone())?
+            let lv = ctx.to_f32_vec(lt)?
+            if lv.len() != 1u64 { return false }
+            lo = lv[0u64]
+        }
+        if node.inputs.len() >= 3u64 && !node.inputs[2u64].is_empty() {
+            let ht = onnx_cpu_get(mut ctx, prog, inputs, env, mut ctx_env, mut resident, node.inputs[2u64].clone())?
+            let hv = ctx.to_f32_vec(ht)?
+            if hv.len() != 1u64 { return false }
+            hi = hv[0u64]
+        }
+        let y = ctx.clamp(t, lo, hi)?
+        onnx_cpu_publish(mut ctx, mut env, mut ctx_env, mut resident, out_name, y, keep_host)?
+        return true
+    }
+    false
+}

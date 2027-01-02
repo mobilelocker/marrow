@@ -108,6 +108,8 @@ Rules implemented here:
 
 `heron_run_page_device` sends the ONNX graph through `run_onnx_device`. `GridSample` has a CUDA kernel and a CPU kernel. This development VM has no GPU, so CUDA numerics and residency are unverified. Integer label decode must stay on the integer path. The session already keeps int64 metadata on the host when both operands are host tensors.
 
+On the current session, these Heron nodes still leave the device path: `ReduceMax`, `TopK`, `Expand`, `Tile`, `GatherElements`, non-scalar `Gather`, `Equal`, `Not`, `Mod`, `And`, and `Cast` when the source tensor is already on device. `Shape` stays on the host by design. The convolution and deformable-attention body has device kernels for `Conv`, `MatMul`, `LayerNormalization`, `Softmax`, `GridSample`, `Resize` and the elementwise ops.
+
 ## bloodling-serve handoff
 
 Keep the ONNX file and checksum beside the service image. Call the Blood API once per page image. Feed `clusters` into the existing reading-order and table stages. If the serve path still has text cells, run the remaining cell-assignment half of `LayoutPostprocessor` after this API returns.
