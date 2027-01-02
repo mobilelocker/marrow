@@ -738,8 +738,9 @@ pub fn Context.conv2d(mut ctx: Context, input: Tensor, weight: Tensor, bias: Opt
                         let k_dim = c_in * kh * kw
                         let is_1x1 = kh == 1u64 && kw == 1u64 && stride_h == 1i64 && stride_w == 1i64 && pad_h == 0i64 && pad_w == 0i64
                         let is_3x3 = kh == 3u64 && kw == 3u64 && stride_h == 1i64 && stride_w == 1i64 && dil_h == 1i64 && dil_w == 1i64 && hw_out >= 16384u64 && c_in <= 128u64 && c_out <= 64u64
+                        let is_stem = c_in <= 4u64 && kh == 3u64 && kw == 3u64 && stride_h == 2i64 && stride_w == 2i64 && dil_h == 1i64 && dil_w == 1i64
                         let w_slice = w_data[w_off..(w_off + c_out * k_dim)]
-                        if is_3x3 {
+                        if is_3x3 || is_stem {
                             Backend.conv2d_f32(
                                 x_data[x_off..(x_off + n * c_in * hw_in)],
                                 w_slice,

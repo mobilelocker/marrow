@@ -72,3 +72,7 @@ jobs:
           python3 -m pip install --quiet numpy pillow onnxruntime
           blood build ppocr_cpu_bench.main --release --frozen -o build/ppocr_cpu_bench
           python3 tools/ppocr_ort_bench.py --guard-det --threads 4 --runs 5 --warmup 1 --binary build/ppocr_cpu_bench
+          git fetch origin main
+          git worktree add /tmp/marrow-main origin/main
+          (cd /tmp/marrow-main && blood pkg fetch && blood build ppocr_cpu_bench.main --release --frozen -o /tmp/ppocr_main)
+          python3 tests/regression_guard.py --ort --binary build/ppocr_cpu_bench --baseline-binary /tmp/ppocr_main
