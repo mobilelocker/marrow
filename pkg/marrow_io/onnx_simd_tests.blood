@@ -52,3 +52,25 @@ test "onnx SIMD channel broadcast multiplies each NCHW plane" {
         } catch { _ => assert(false) }
     }
 }
+
+test "onnx leading scalar Mul matches the scalar product" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let scale = onnx_test_operand("S", [1u64], [2.0f32])
+            let x = onnx_test_operand("X", [1u64, 1u64, 1u64, 4u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+            let y = onnx_compute_broadcast_f32(scale, x, "Mul")?
+            assert(y.data[0] == 2.0f32 && y.data[3] == 8.0f32)
+        } catch { _ => assert(false) }
+    }
+}
+
+test "onnx batched channel Mul scales each NCHW sample" {
+    provide { marrow_core.Backend.CpuSimd } {
+        try {
+            let x = onnx_test_operand("X", [2u64, 1u64, 1u64, 2u64], [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+            let scale = onnx_test_operand("S", [2u64, 1u64, 1u64, 1u64], [2.0f32, 0.5f32])
+            let y = onnx_compute_broadcast_f32(x, scale, "Mul")?
+            assert(y.data[0] == 2.0f32 && y.data[1] == 4.0f32 && y.data[2] == 1.5f32 && y.data[3] == 2.0f32)
+        } catch { _ => assert(false) }
+    }
+}

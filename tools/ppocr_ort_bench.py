@@ -41,6 +41,11 @@ MODELS = {
         "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/paddle/PP-OCRv4/rec/en_PP-OCRv4_rec_mobile/en_dict.txt",
         "sha256": "5662df9d2d03f0e8ca0d3b0649d6acbab904b6a14b3d3521463c71c37c668ce3",
     },
+    "heron": {
+        "file": "heron_model.onnx",
+        "url": "https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/40bde044036bb181c130ddf6c51792187268748f/model.onnx",
+        "sha256": "59c81a3a2923042d85034ffc487f8f47e4854117e879aef89b2b9f728fb4922a",
+    },
 }
 
 DET_SIZES = ((736, 1888), (736, 1280), (640, 960))
@@ -128,6 +133,25 @@ def render_page(texts: tuple[str, ...], height: int, width: int) -> np.ndarray:
     return chw[None, ...]
 
 
+def heron_inputs() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    from PIL import Image, ImageDraw, ImageFont
+
+    page = Image.new("RGB", (850, 1100), (255, 255, 255))
+    draw = ImageDraw.Draw(page)
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 28)
+    except OSError:
+        font = ImageFont.load_default()
+    draw.text((48, 40), "Heron layout page", fill=(0, 0, 0), font=font)
+    draw.rectangle((48, 120, 800, 420), outline=(0, 0, 0), width=3)
+    draw.text((64, 150), "Section header", fill=(0, 0, 0), font=font)
+    resized = page.resize((640, 640), Image.BILINEAR)
+    pixels = np.asarray(resized).astype(np.float32)
+    images = np.transpose(pixels, (2, 0, 1))[None, ...]
+    sizes = np.array([[850.0, 1100.0]], dtype=np.float32)
+    return images, sizes, images.astype(np.uint8), sizes.astype(np.int64)
+
+
 def rec_batch(count: int) -> np.ndarray:
     crops = [render_line(REC_TEXTS[i], 48, 320) for i in range(count)]
     return np.stack(crops, axis=0)
@@ -179,6 +203,20 @@ def ort_run(session, array: np.ndarray) -> np.ndarray:
     return session.run(None, {name: array})[0]
 
 
+def time_ort_heron(session, images: np.ndarray, sizes: np.ndarray, warmup: int, runs: int) -> tuple[float, list[np.ndarray]]:
+    outs = None
+    feed = {"images": images, "orig_target_sizes": sizes}
+    for _ in range(warmup):
+        outs = session.run(None, feed)
+    samples = []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        outs = session.run(None, feed)
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    assert outs is not None
+    return median_ms(samples), outs
+
+
 def median_ms(samples: list[float]) -> float:
     return float(statistics.median(samples))
 
@@ -197,9 +235,23 @@ def time_ort(session, array: np.ndarray, warmup: int, runs: int) -> tuple[float,
 
 
 def time_marrow(binary: Path, threads: int, model: Path, inp: Path, out: Path, warmup: int, runs: int, profile: bool) -> tuple[float, dict]:
+    return time_marrow_cmd(
+        [str(binary), str(threads), str(model), str(inp), str(out)],
+        threads, warmup, runs, profile,
+    )
+
+
+def time_marrow_multi(binary: Path, threads: int, model: Path, out_dir: Path, inputs: list[Path], warmup: int, runs: int, profile: bool) -> tuple[float, dict]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [str(binary), str(threads), str(model), "--multi", str(out_dir)]
+    cmd.extend(str(path) for path in inputs)
+    return time_marrow_cmd(cmd, threads, warmup, runs, profile)
+
+
+def time_marrow_cmd(cmd: list[str], threads: int, warmup: int, runs: int, profile: bool) -> tuple[float, dict]:
     env = os.environ.copy()
     env["BLOOD_THREADS"] = str(threads)
-    cmd = [str(binary), str(threads), str(model), str(inp), str(out)]
+    cmd = list(cmd)
     if profile:
         cmd.append("profile")
     last = ""
@@ -267,6 +319,7 @@ def main() -> int:
     cases.append(("cls", "cls_6", paths["cls"], cls_batch()))
     cases.append(("rec", "rec_8", paths["rec"], rec_batch(8)))
     cases.append(("rec", "rec_16", paths["rec"], rec_batch(16)))
+    heron_images, heron_sizes, heron_images_u8, heron_sizes_i64 = heron_inputs()
 
     report = {"cases": [], "parity_atol": PARITY_ATOL}
     failed = False
@@ -275,6 +328,7 @@ def main() -> int:
             "det": ort_session(paths["det"], threads),
             "cls": ort_session(paths["cls"], threads),
             "rec": ort_session(paths["rec"], threads),
+            "heron": ort_session(paths["heron"], threads),
         }
         for kind, name, model, array in cases:
             inp = work / f"{name}.npy"
@@ -319,6 +373,54 @@ def main() -> int:
             if args.profile:
                 for op, info in sorted(profile_rows.items(), key=lambda item: -item[1]["ms"]):
                     print(f"  op {op} calls={info['calls']} ms={info['ms']:.3f}")
+
+        heron_dir = work / f"heron_t{threads}"
+        write_npy(work / "heron_images.npy", heron_images)
+        write_npy(work / "heron_sizes.npy", heron_sizes)
+        ort_ms, ort_outs = time_ort_heron(sessions["heron"], heron_images_u8, heron_sizes_i64, args.warmup, args.runs)
+        marrow_ms, profile_rows = time_marrow_multi(
+            binary, threads, paths["heron"], heron_dir,
+            [work / "heron_images.npy", work / "heron_sizes.npy"],
+            args.warmup, args.runs, args.profile,
+        )
+        marrow_scores = np.load(heron_dir / "out_2.npy")
+        marrow_boxes = np.load(heron_dir / "out_1.npy")
+        marrow_labels = np.load(heron_dir / "out_0.npy")
+        score_diff = max_abs(marrow_scores, ort_outs[2])
+        marrow_score_flat = marrow_scores.reshape(-1)
+        ort_score_flat = ort_outs[2].reshape(-1)
+        keep = (marrow_score_flat >= 0.3) | (ort_score_flat >= 0.3)
+        box_diff = max_abs(marrow_boxes.reshape(-1, 4)[keep], ort_outs[1].reshape(-1, 4)[keep]) if np.any(keep) else 0.0
+        label_match = bool(np.array_equal(
+            np.rint(marrow_labels.reshape(-1)[keep]).astype(np.int64),
+            ort_outs[0].reshape(-1)[keep].astype(np.int64),
+        )) if np.any(keep) else True
+        diff = max(score_diff, box_diff)
+        row = {
+            "name": "heron_640",
+            "kind": "heron",
+            "threads": threads,
+            "marrow_ms": marrow_ms,
+            "ort_ms": ort_ms,
+            "ratio": marrow_ms / ort_ms if ort_ms else None,
+            "max_abs": diff,
+            "score_max_abs": score_diff,
+            "box_max_abs": box_diff,
+            "label_match": bool(label_match),
+            "parity": diff <= PARITY_ATOL and bool(label_match),
+        }
+        if not row["parity"]:
+            failed = True
+        if args.profile:
+            row["profile"] = profile_rows
+        report["cases"].append(row)
+        print(
+            f"heron_640 threads={threads} marrow_ms={marrow_ms:.3f} ort_ms={ort_ms:.3f} "
+            f"ratio={row['ratio']:.3f} max_abs={diff:.6g} parity={row['parity']} labels={label_match}"
+        )
+        if args.profile:
+            for op, info in sorted(profile_rows.items(), key=lambda item: -item[1]["ms"]):
+                print(f"  op {op} calls={info['calls']} ms={info['ms']:.3f}")
 
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

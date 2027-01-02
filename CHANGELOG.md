@@ -6,6 +6,8 @@ This file records notable changes to `marrow` for human readers. Dates follow IS
 
 - Keep Heron CPU activations in the ONNX `Context` across `Relu`, `Add`, `Mul`, `MatMul`, `Reshape`, `GridSample`, `Concat`, `Split` and `LayerNormalization`. NCHW channel broadcasts use the backend channel kernel.
 - Run Heron decode ops `ReduceMax`, `TopK`, `Expand`, `Tile`, `Gather`, `GatherElements`, `Equal`, `Not`, `Mod`, `And` and integer `Cast` on the CUDA device path.
+- Broadcast ONNX Mul, Add, Sub and Div with SIMD when either operand is a scalar, including a leading scalar, and when an NCHW tensor meets a per-sample channel scale. Scalar broadcasts split across CPU threads.
+- Fold ONNX BatchNormalization and constant scalar or per-channel Mul/Add into the preceding Conv at load time, and drop Constant and Identity nodes that no longer need to run.
 - Time the real PP-OCRv4 detection, classification and recognition graphs on synthetic pages and crop batches, with ONNX Runtime CPU as the test-only reference.
 - Parallelize large CPU `Add`, `Mul`, `Div`, activations, BatchNorm, Resize, im2col and host copies across `marrow_cpu_mt` threads when the tensor has at least 65536 elements. Wide NN GEMM uses one `f32x8` column slice per thread.
 - Make `marrow_run --threads N` set `BLOOD_THREADS` before the CPU pool starts. `marrow_cpu_mt` splits depthwise planes across threads, and small-M GEMM now runs the `f32x8` kernel on one column slice per thread.

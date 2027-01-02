@@ -1444,6 +1444,18 @@ fn cpu_mt_channel(kind: u8, input: [f32], channel: [f32], mut out: [f32], batch:
         return ()
     }
     let planes = batch * channels
+    // A scalar broadcast is one plane, so split the contiguous span instead of the plane count.
+    if planes <= 1u64 {
+        let chunk = cpu_mt_chunk(hw)
+        let scale = channel[0]
+        std.tasks.par_for_chunks_mut(mut out, chunk, |ci: u64, mut dst: [f32]| {
+            let s0 = ci * chunk
+            let one = Vec.new<f32>()
+            one.push(scale)
+            marrow_core.cpu_channel_f32(kind, input[s0..(s0 + dst.len())], one.view_of(), mut dst, 1u64, 1u64, dst.len())
+        })
+        return ()
+    }
     let chunk = cpu_mt_chunk(planes)
     std.tasks.par_for_chunks_mut(mut out, chunk * hw, |ci: u64, mut dst: [f32]| {
         let p0 = ci * chunk

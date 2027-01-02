@@ -513,7 +513,7 @@ pub fn load_onnx_bytes(bytes: [u8]) -> OnnxProgram fails { marrow_core.MarrowErr
             }
         }
     }
-    prog
+    onnx_optimize_program(move prog)
 }
 
 fn onnx_gelu_tanh(node: view OnnxNode) -> bool fails { marrow_core.MarrowError } {
@@ -795,14 +795,48 @@ fn onnx_backend_broadcast_f32(a: view OnnxTensor, b: view OnnxTensor, mut out: V
         marrow_core.Backend.channel_f32(kind, a.data.view_of(), channel.view_of(), mut out.view_of_mut(), 1u64, 1u64, out_len)
         return true
     }
+    // A leading scalar still broadcasts across the whole activation.
+    if a.data.len() == 1u64 && b.data.len() == out_len {
+        if op == "Add" || op == "Mul" {
+            let channel = Vec.new<f32>()
+            channel.push(a.data[0])
+            marrow_core.Backend.channel_f32(kind, b.data.view_of(), channel.view_of(), mut out.view_of_mut(), 1u64, 1u64, out_len)
+            return true
+        }
+        let scale = a.data[0]
+        let sv = std.simd.f32x8.splat(scale)
+        let i = 0u64
+        while i + 8u64 <= out_len {
+            let bv = std.simd.f32x8.load_slice(b.data.view_of(), i)
+            let rv = if op == "Sub" { std.simd.f32x8.sub(sv, bv) } else { std.simd.f32x8.div(sv, bv) }
+            std.simd.f32x8.store_slice(rv, mut out, i)
+            i += 8u64
+        }
+        while i < out_len {
+            out[i] = if op == "Sub" { scale - b.data[i] } else { scale / b.data[i] }
+            i += 1u64
+        }
+        return true
+    }
     if a.dims.len() != 4u64 || dims.len() != 4u64 { return false }
+    let batch = a.dims[0]
     let channels = a.dims[1]
     let hw = a.dims[2] * a.dims[3]
-    let channel_vec = (b.dims.len() == 1u64 && b.dims[0] == channels) ||
+    if hw == 0u64 || channels == 0u64 || batch == 0u64 { return false }
+    if a.data.len() != batch * channels * hw { return false }
+    let shared_channel = (b.dims.len() == 1u64 && b.dims[0] == channels) ||
+        (b.dims.len() == 3u64 && b.dims[0] == channels && b.dims[1] == 1u64 && b.dims[2] == 1u64) ||
         (b.dims.len() == 4u64 && b.dims[0] == 1u64 && b.dims[1] == channels && b.dims[2] == 1u64 && b.dims[3] == 1u64)
-    if !channel_vec || hw == 0u64 || channels == 0u64 { return false }
-    if a.data.len() != a.dims[0] * channels * hw || b.data.len() != channels { return false }
-    marrow_core.Backend.channel_f32(kind, a.data.view_of(), b.data.view_of(), mut out.view_of_mut(), a.dims[0], channels, hw)
+    if shared_channel && b.data.len() == channels {
+        marrow_core.Backend.channel_f32(kind, a.data.view_of(), b.data.view_of(), mut out.view_of_mut(), batch, channels, hw)
+        return true
+    }
+    let batched_channel = b.dims.len() == 4u64 && b.dims[0] == batch && b.dims[1] == channels && b.dims[2] == 1u64 && b.dims[3] == 1u64 && b.data.len() == batch * channels
+    if !batched_channel { return false }
+    for n in 0u64..batch {
+        let off = n * channels * hw
+        marrow_core.Backend.channel_f32(kind, a.data[off..(off + channels * hw)], b.data[(n * channels)..((n + 1u64) * channels)], mut out[off..(off + channels * hw)], 1u64, channels, hw)
+    }
     true
 }
 
