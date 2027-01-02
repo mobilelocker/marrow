@@ -41,6 +41,7 @@ Heron scores must stay within max abs `1e-3`. Boxes and labels must match for ev
 | Winograd F(2x2, 3x3) for stride-1 3x3 with at least 32 channels | 1538.016 | 602.181 | 4328.752 | 9.573 | 4.310 | 10.486 | reverted |
 | fuse Add with a following Relu | 1488.442 | 561.940 | 3865.297 | 13.726 | 4.250 | 9.363 | reverted |
 | SIMD spatial mean for GlobalAveragePool | 1426.629 | 602.905 | 3705.346 | 9.760 | 4.313 | 8.836 | kept |
+| split packed 1x1 panels across threads without tile copies | 1427.742 | 602.062 | 3751.607 | 8.978 | 4.318 | 9.113 | kept |
 
 Baseline parity passed on all cases. Detection max abs stayed under `4e-4`. Recognition logits stayed under `6e-6`, and decoded text matched ONNX Runtime.
 
