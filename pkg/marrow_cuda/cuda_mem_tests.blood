@@ -2,16 +2,13 @@
 namespace marrow_cuda
 
 test "CUDA memory info and driver version skip without a GPU" {
+    provide { CudaSys } { skip_without_nvidia_device() }
     provide { CudaSys, CudaTrainSys } {
         let free_b: u64 = 0u64
         let total_b: u64 = 0u64
         let version: i32 = 0i32
-        let mem_rc = CudaSys.mem_info(mut free_b, mut total_b)
-        let ver_rc = CudaSys.driver_version(mut version)
-        if mem_rc != 0i32 || ver_rc != 0i32 {
-            assert(mem_rc != 0i32 && ver_rc != 0i32)
-            return
-        }
+        assert(CudaSys.mem_info(mut free_b, mut total_b) == 0i32)
+        assert(CudaSys.driver_version(mut version) == 0i32)
         assert(total_b > 0u64 && free_b <= total_b)
         assert(version >= 12000i32)
         let peak = CudaTrainSys.peak_bytes()
@@ -20,53 +17,39 @@ test "CUDA memory info and driver version skip without a GPU" {
 }
 
 test "CUDA AveragePool ceil_mode and count_include_pad match CPU and skip without a GPU" {
+    provide { CudaSys } { skip_without_nvidia_device() }
     provide { CudaSys, Cuda } {
-        let major: i32 = 0i32
-        let minor: i32 = 0i32
-        let vram: i32 = 0i32
-        if CudaSys.device_info(mut major, mut minor, mut vram) != 0i32 {
-            return
-        }
-        provide { marrow_core.Backend.Cuda } {
-            let ctx = marrow_core.Context.default(0u64)
-            try {
-                let cpu = ctx.from_f32_slice([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32], [1u64, 1u64, 3u64, 3u64], false)?
-                let gpu = ctx.to_device_backend(cpu, marrow_core.Device.Cuda { index: 0u8 })?
-                let host = ctx.to_f32_vec(ctx.avg_pool2d_onnx(cpu, 2u64, 2u64, 2u64, 2u64, 0i64, 0i64, 0i64, 0i64, 1i64, 1i64, 2u64, 2u64, false)?)?
-                let dev = ctx.to_f32_vec(ctx.to_device_backend(ctx.avg_pool2d_onnx(gpu, 2u64, 2u64, 2u64, 2u64, 0i64, 0i64, 0i64, 0i64, 1i64, 1i64, 2u64, 2u64, false)?, marrow_core.Device.Cpu)?)?
-                for i in 0u64..host.len() { assert(std.f32.abs(host[i] - dev[i]) <= 1.0e-4f32) }
-                let one = ctx.from_f32_slice([4.0f32], [1u64, 1u64, 1u64, 1u64], false)?
-                let one_gpu = ctx.to_device_backend(one, marrow_core.Device.Cuda { index: 0u8 })?
-                let host_pad = ctx.to_f32_vec(ctx.avg_pool2d_onnx(one, 2u64, 2u64, 1u64, 1u64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 2u64, 2u64, true)?)?
-                let dev_pad = ctx.to_f32_vec(ctx.to_device_backend(ctx.avg_pool2d_onnx(one_gpu, 2u64, 2u64, 1u64, 1u64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 2u64, 2u64, true)?, marrow_core.Device.Cpu)?)?
-                for i in 0u64..host_pad.len() { assert(std.f32.abs(host_pad[i] - dev_pad[i]) <= 1.0e-4f32) }
-            } catch {
-                _ => { assert(false) }
-            }
+        let ctx = marrow_core.Context.default(0u64)
+        try {
+            let cpu = ctx.from_f32_slice([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32], [1u64, 1u64, 3u64, 3u64], false)?
+            let gpu = ctx.to_device_backend(cpu, marrow_core.Device.Cuda { index: 0u8 })?
+            let host = ctx.to_f32_vec(ctx.avg_pool2d_onnx(cpu, 2u64, 2u64, 2u64, 2u64, 0i64, 0i64, 0i64, 0i64, 1i64, 1i64, 2u64, 2u64, false)?)?
+            let dev = ctx.to_f32_vec(ctx.to_device_backend(ctx.avg_pool2d_onnx(gpu, 2u64, 2u64, 2u64, 2u64, 0i64, 0i64, 0i64, 0i64, 1i64, 1i64, 2u64, 2u64, false)?, marrow_core.Device.Cpu)?)?
+            for i in 0u64..host.len() { assert(std.f32.abs(host[i] - dev[i]) <= 1.0e-4f32) }
+            let one = ctx.from_f32_slice([4.0f32], [1u64, 1u64, 1u64, 1u64], false)?
+            let one_gpu = ctx.to_device_backend(one, marrow_core.Device.Cuda { index: 0u8 })?
+            let host_pad = ctx.to_f32_vec(ctx.avg_pool2d_onnx(one, 2u64, 2u64, 1u64, 1u64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 2u64, 2u64, true)?)?
+            let dev_pad = ctx.to_f32_vec(ctx.to_device_backend(ctx.avg_pool2d_onnx(one_gpu, 2u64, 2u64, 1u64, 1u64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 2u64, 2u64, true)?, marrow_core.Device.Cpu)?)?
+            for i in 0u64..host_pad.len() { assert(std.f32.abs(host_pad[i] - dev_pad[i]) <= 1.0e-4f32) }
+        } catch {
+            _ => { assert(false) }
         }
     }
 }
 
 test "CUDA floor and amax match CPU and skip without a GPU" {
+    provide { CudaSys } { skip_without_nvidia_device() }
     provide { CudaSys, Cuda } {
-        let major: i32 = 0i32
-        let minor: i32 = 0i32
-        let vram: i32 = 0i32
-        if CudaSys.device_info(mut major, mut minor, mut vram) != 0i32 {
-            return
-        }
-        provide { marrow_core.Backend.Cuda } {
-            let ctx = marrow_core.Context.default(0u64)
-            try {
-                let cpu = ctx.from_f32_slice([1.2f32, -1.7f32, 3.0f32, 0.5f32], [2u64, 2u64], false)?
-                let gpu = ctx.to_device_backend(cpu, marrow_core.Device.Cuda { index: 0u8 })?
-                let flo = ctx.to_f32_vec(ctx.to_device_backend(ctx.floor(gpu)?, marrow_core.Device.Cpu)?)?
-                assert(flo[0u64] == 1.0f32 && flo[1u64] == -2.0f32)
-                let mx = ctx.to_f32_vec(ctx.to_device_backend(ctx.amax(gpu, [1i64], false)?, marrow_core.Device.Cpu)?)?
-                assert(mx[0u64] == 1.2f32 && mx[1u64] == 3.0f32)
-            } catch {
-                _ => { assert(false) }
-            }
+        let ctx = marrow_core.Context.default(0u64)
+        try {
+            let cpu = ctx.from_f32_slice([1.2f32, -1.7f32, 3.0f32, 0.5f32], [2u64, 2u64], false)?
+            let gpu = ctx.to_device_backend(cpu, marrow_core.Device.Cuda { index: 0u8 })?
+            let flo = ctx.to_f32_vec(ctx.to_device_backend(ctx.floor(gpu)?, marrow_core.Device.Cpu)?)?
+            assert(flo[0u64] == 1.0f32 && flo[1u64] == -2.0f32)
+            let mx = ctx.to_f32_vec(ctx.to_device_backend(ctx.amax(gpu, [1i64], false)?, marrow_core.Device.Cpu)?)?
+            assert(mx[0u64] == 1.2f32 && mx[1u64] == 3.0f32)
+        } catch {
+            _ => { assert(false) }
         }
     }
 }

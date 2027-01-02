@@ -2,6 +2,7 @@
 namespace marrow_cuda
 
 test "qa_reg #3 CachingAllocator split hold flush coalesce and event destroy" {
+    provide { CudaSys } { skip_without_nvidia_device() }
     provide { CudaSys } {
         let alloc = CachingAllocator.new()
         let p1 = alloc.alloc(8192u64) catch { _ => { assert(false); return } }
@@ -49,6 +50,7 @@ fn check_cuda_raw_dtype(mut ctx: marrow_core.Context, dims: [u64], dtype: marrow
 }
 
 test "qa_reg #8 CudaTransfer raw-byte round-trip for I64 F16 Bf16 Bool" {
+    provide { CudaSys } { skip_without_nvidia_device() }
     provide { CudaTrainSys, CudaTransfer } {
         cuda_train_init_path("marrow_cuda_train_ops.cubin") catch { _ => { assert(false); return } }
         let ctx = marrow_core.Context.default(808u64)
@@ -69,6 +71,7 @@ test "qa_reg #8 CudaTransfer raw-byte round-trip for I64 F16 Bf16 Bool" {
 }
 
 test "qa_reg #25 open_q6 TR_POOL_MAX > 4096 live_allocs==0 and TR_GEMM_CACHE_MAX > 256 LRU eviction" {
+    provide { CudaSys } { skip_without_nvidia_device() }
     provide { CudaTrainSys } {
         cuda_train_init_path("marrow_cuda_train_ops.cubin") catch { _ => { assert(false); return } }
         let base_live = CudaTrainSys.live_allocs()

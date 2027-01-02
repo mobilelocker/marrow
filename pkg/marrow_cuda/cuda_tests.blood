@@ -1,7 +1,18 @@
 /// Live RTX 3060 tests for `marrow_cuda`: `cublasLt` F32/F16/BF16, `CachingAllocator`, `CudaGraph`, and Blood->NVPTX kernels.
 namespace marrow_cuda
 
+/// Skip the calling test when no NVIDIA driver or device is present.
+/// Init codes 10, 13, and 14 mean the driver or device is missing. Other init
+/// failures stay live so a broken CUDA install still fails the test.
+fn skip_without_nvidia_device() needs { CudaSys, std.test.Asserts } {
+    let rc = CudaSys.init()
+    if rc == 10i32 || rc == 13i32 || rc == 14i32 {
+        std.r#test.skip("no NVIDIA device present")
+    }
+}
+
 test "cublasLt F32 F16 BF16 GEMM matches CpuSimd on live GPU" {
+    provide { CudaSys } { skip_without_nvidia_device() }
     provide { CudaSys, Cuda } {
         let major: i32 = 0i32
         let minor: i32 = 0i32
@@ -42,6 +53,7 @@ test "cublasLt F32 F16 BF16 GEMM matches CpuSimd on live GPU" {
 }
 
 test "CachingAllocator reuses splits records stream event and CudaGraph replays" {
+    provide { CudaSys } { skip_without_nvidia_device() }
     provide { CudaSys } {
         let alloc = CachingAllocator.new()
         let p1 = alloc.alloc(8192u64) catch { _ => { assert(false); return } }
@@ -83,6 +95,7 @@ test "CachingAllocator reuses splits records stream event and CudaGraph replays"
 }
 
 test "Blood-lowered NVPTX kernels vec_add rmsnorm softmax and FlashAttention match CPU" {
+    provide { CudaSys } { skip_without_nvidia_device() }
     provide { CudaSys } {
         let mod_h: u64 = 0u64
         let load_rc = CudaSys.load_module_file(c"marrow_cuda_kernels.cubin", mut mod_h)
