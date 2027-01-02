@@ -904,69 +904,111 @@ fn conv3x3_panel(
     oc_n: u64,
 ) {
     let hw_out = h_out * w_out
+    let out_c0 = if out.len() == oc_n * hw_out { 0u64 } else { oc0 }
     let has_bias = bias.len() >= c_out
     let rows = Vec.with_capacity<f32>(oc_n * w_out)
     for _i in 0u64..(oc_n * w_out) { rows.push(0.0f32) }
     for oh in 0u64..h_out {
-        for oc in 0u64..oc_n {
-            let bv = if has_bias { bias[oc0 + oc] } else { 0.0f32 }
-            let bias8 = std.simd.f32x8.splat(bv)
-            let base = oc * w_out
-            let j = 0u64
-            while j + 8u64 <= w_out {
-                std.simd.f32x8.store_slice(bias8, mut rows, base + j)
-                j += 8u64
+        let ow_tile = 0u64
+        while ow_tile < w_out {
+            let mut_interior = ow_tile + 8u64 <= w_out
+            let kx_check = 0u64
+            while mut_interior && kx_check < 3u64 {
+                let left = ow_tile.to_i64() - pad_w + kx_check.to_i64()
+                if left < 0i64 || left + 7i64 >= w_in.to_i64() { mut_interior = false }
+                kx_check += 1u64
             }
-            while j < w_out {
-                rows[base + j] = bv
-                j += 1u64
-            }
-        }
-        for ic in 0u64..c_in {
-            let in_base = ((batch * c_in + ic) * h_in) * w_in
-            for ky in 0u64..3u64 {
-                let ih = oh.to_i64() - pad_h + ky.to_i64()
-                if ih < 0i64 || ih >= h_in.to_i64() { continue }
-                let in_row = in_base + ih.to_u64() * w_in
-                for kx in 0u64..3u64 {
-                    let iw0 = 0i64 - pad_w + kx.to_i64()
-                    let ow_start: u64 = if iw0 < 0i64 { (0i64 - iw0).to_u64() } else { 0u64 }
-                    let max_ow_i = w_in.to_i64() - iw0
-                    let ow_end: u64 = if max_ow_i <= 0i64 { 0u64 } else if max_ow_i.to_u64() < w_out { max_ow_i.to_u64() } else { w_out }
-                    let ow = ow_start
-                    while ow + 8u64 <= ow_end {
-                        let iv = std.simd.f32x8.load_slice(input, in_row + (ow.to_i64() + iw0).to_u64())
-                        for oc in 0u64..oc_n {
-                            let wv = weight[((oc0 + oc) * c_in + ic) * 9u64 + ky * 3u64 + kx]
-                            let base = oc * w_out + ow
-                            let ov = std.simd.f32x8.load_slice(rows.view_of(), base)
-                            std.simd.f32x8.store_slice(std.simd.f32x8.fma(iv, std.simd.f32x8.splat(wv), ov), mut rows, base)
+            if mut_interior {
+                let a0 = std.simd.f32x8.splat(if has_bias && oc_n > 0u64 { bias[oc0] } else { 0.0f32 })
+                let a1 = std.simd.f32x8.splat(if has_bias && oc_n > 1u64 { bias[oc0 + 1u64] } else { 0.0f32 })
+                let a2 = std.simd.f32x8.splat(if has_bias && oc_n > 2u64 { bias[oc0 + 2u64] } else { 0.0f32 })
+                let a3 = std.simd.f32x8.splat(if has_bias && oc_n > 3u64 { bias[oc0 + 3u64] } else { 0.0f32 })
+                let a4 = std.simd.f32x8.splat(if has_bias && oc_n > 4u64 { bias[oc0 + 4u64] } else { 0.0f32 })
+                let a5 = std.simd.f32x8.splat(if has_bias && oc_n > 5u64 { bias[oc0 + 5u64] } else { 0.0f32 })
+                for ic in 0u64..c_in {
+                    let in_base = ((batch * c_in + ic) * h_in) * w_in
+                    for ky in 0u64..3u64 {
+                        let ih = oh.to_i64() - pad_h + ky.to_i64()
+                        if ih < 0i64 || ih >= h_in.to_i64() { continue }
+                        let in_row = in_base + ih.to_u64() * w_in
+                        for kx in 0u64..3u64 {
+                            let iw = ow_tile.to_i64() - pad_w + kx.to_i64()
+                            let iv = std.simd.f32x8.load_slice(input, in_row + iw.to_u64())
+                            if oc_n > 0u64 { a0 = std.simd.f32x8.fma(iv, std.simd.f32x8.splat(weight[(oc0 * c_in + ic) * 9u64 + ky * 3u64 + kx]), a0) }
+                            if oc_n > 1u64 { a1 = std.simd.f32x8.fma(iv, std.simd.f32x8.splat(weight[((oc0 + 1u64) * c_in + ic) * 9u64 + ky * 3u64 + kx]), a1) }
+                            if oc_n > 2u64 { a2 = std.simd.f32x8.fma(iv, std.simd.f32x8.splat(weight[((oc0 + 2u64) * c_in + ic) * 9u64 + ky * 3u64 + kx]), a2) }
+                            if oc_n > 3u64 { a3 = std.simd.f32x8.fma(iv, std.simd.f32x8.splat(weight[((oc0 + 3u64) * c_in + ic) * 9u64 + ky * 3u64 + kx]), a3) }
+                            if oc_n > 4u64 { a4 = std.simd.f32x8.fma(iv, std.simd.f32x8.splat(weight[((oc0 + 4u64) * c_in + ic) * 9u64 + ky * 3u64 + kx]), a4) }
+                            if oc_n > 5u64 { a5 = std.simd.f32x8.fma(iv, std.simd.f32x8.splat(weight[((oc0 + 5u64) * c_in + ic) * 9u64 + ky * 3u64 + kx]), a5) }
                         }
-                        ow += 8u64
                     }
-                    while ow < ow_end {
-                        let iv = input[in_row + (ow.to_i64() + iw0).to_u64()]
-                        for oc in 0u64..oc_n {
-                            let wv = weight[((oc0 + oc) * c_in + ic) * 9u64 + ky * 3u64 + kx]
-                            rows[oc * w_out + ow] = rows[oc * w_out + ow] + iv * wv
+                }
+                if oc_n > 0u64 { std.simd.f32x8.store_slice(a0, mut out, out_c0 * hw_out + oh * w_out + ow_tile) }
+                if oc_n > 1u64 { std.simd.f32x8.store_slice(a1, mut out, (out_c0 + 1u64) * hw_out + oh * w_out + ow_tile) }
+                if oc_n > 2u64 { std.simd.f32x8.store_slice(a2, mut out, (out_c0 + 2u64) * hw_out + oh * w_out + ow_tile) }
+                if oc_n > 3u64 { std.simd.f32x8.store_slice(a3, mut out, (out_c0 + 3u64) * hw_out + oh * w_out + ow_tile) }
+                if oc_n > 4u64 { std.simd.f32x8.store_slice(a4, mut out, (out_c0 + 4u64) * hw_out + oh * w_out + ow_tile) }
+                if oc_n > 5u64 { std.simd.f32x8.store_slice(a5, mut out, (out_c0 + 5u64) * hw_out + oh * w_out + ow_tile) }
+                ow_tile += 8u64
+                continue
+            }
+            let ow_end = if ow_tile + 8u64 < w_out { ow_tile + 8u64 } else { w_out }
+            for oc in 0u64..oc_n {
+                let bv = if has_bias { bias[oc0 + oc] } else { 0.0f32 }
+                for ow in ow_tile..ow_end { rows[oc * w_out + ow] = bv }
+            }
+            for ic in 0u64..c_in {
+                let in_base = ((batch * c_in + ic) * h_in) * w_in
+                for ky in 0u64..3u64 {
+                    let ih = oh.to_i64() - pad_h + ky.to_i64()
+                    if ih < 0i64 || ih >= h_in.to_i64() { continue }
+                    let in_row = in_base + ih.to_u64() * w_in
+                    for kx in 0u64..3u64 {
+                        let iw0 = 0i64 - pad_w + kx.to_i64()
+                        let ow = ow_tile
+                        while ow + 8u64 <= ow_end {
+                            let iw = ow.to_i64() + iw0
+                            if iw >= 0i64 && iw + 7i64 < w_in.to_i64() {
+                                let iv = std.simd.f32x8.load_slice(input, in_row + iw.to_u64())
+                                for oc in 0u64..oc_n {
+                                    let wv = weight[((oc0 + oc) * c_in + ic) * 9u64 + ky * 3u64 + kx]
+                                    let base = oc * w_out + ow
+                                    let ov = std.simd.f32x8.load_slice(rows.view_of(), base)
+                                    std.simd.f32x8.store_slice(std.simd.f32x8.fma(iv, std.simd.f32x8.splat(wv), ov), mut rows, base)
+                                }
+                            } else {
+                                for lane in ow..(ow + 8u64) {
+                                    let iw_lane = lane.to_i64() + iw0
+                                    if iw_lane < 0i64 || iw_lane >= w_in.to_i64() { continue }
+                                    let iv = input[in_row + iw_lane.to_u64()]
+                                    for oc in 0u64..oc_n {
+                                        let wv = weight[((oc0 + oc) * c_in + ic) * 9u64 + ky * 3u64 + kx]
+                                        rows[oc * w_out + lane] = rows[oc * w_out + lane] + iv * wv
+                                    }
+                                }
+                            }
+                            ow += 8u64
                         }
-                        ow += 1u64
+                        while ow < ow_end {
+                            let iw = ow.to_i64() + iw0
+                            if iw >= 0i64 && iw < w_in.to_i64() {
+                                let iv = input[in_row + iw.to_u64()]
+                                for oc in 0u64..oc_n {
+                                    let wv = weight[((oc0 + oc) * c_in + ic) * 9u64 + ky * 3u64 + kx]
+                                    rows[oc * w_out + ow] = rows[oc * w_out + ow] + iv * wv
+                                }
+                            }
+                            ow += 1u64
+                        }
                     }
                 }
             }
-        }
-        for oc in 0u64..oc_n {
-            let dst = oc * hw_out + oh * w_out
-            let src = oc * w_out
-            let j = 0u64
-            while j + 8u64 <= w_out {
-                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(rows.view_of(), src + j), mut out, dst + j)
-                j += 8u64
+            for oc in 0u64..oc_n {
+                for ow in ow_tile..ow_end {
+                    out[(out_c0 + oc) * hw_out + oh * w_out + ow] = rows[oc * w_out + ow]
+                }
             }
-            while j < w_out {
-                out[dst + j] = rows[src + j]
-                j += 1u64
-            }
+            ow_tile = ow_end
         }
     }
 }

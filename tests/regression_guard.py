@@ -7,6 +7,7 @@ macOS, and Windows CI catch recurring bug classes in under one second.
 from __future__ import annotations
 
 import json
+import os
 import re
 import statistics
 import subprocess
@@ -541,7 +542,181 @@ def check_marrow_sig_coverage() -> list[str]:
     return errors
 
 
+def tensor_within_tol(actual: "object", reference: "object") -> bool:
+    import numpy as np
+
+    left = np.asarray(actual, dtype=np.float64)
+    right = np.asarray(reference, dtype=np.float64)
+    if left.shape != right.shape:
+        return False
+    max_abs = float(np.max(np.abs(left - right)))
+    scale = float(np.max(np.abs(right)))
+    return max_abs <= max(1e-4, 1e-3 * scale)
+
+
+def box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    union = area_a + area_b - inter
+    if union <= 0.0:
+        return 0.0
+    return inter / union
+
+
+def det_boxes(prob: "object") -> list[tuple[int, int, int, int]]:
+    import numpy as np
+
+    plane = np.asarray(prob, dtype=np.float32)
+    while plane.ndim > 2:
+        plane = plane[0]
+    mask = plane >= 0.3
+    height, width = mask.shape
+    seen = np.zeros_like(mask, dtype=bool)
+    boxes: list[tuple[int, int, int, int]] = []
+    for y in range(height):
+        for x in range(width):
+            if not mask[y, x] or seen[y, x]:
+                continue
+            stack = [(y, x)]
+            seen[y, x] = True
+            min_x = max_x = x
+            min_y = max_y = y
+            count = 0
+            while stack:
+                cy, cx = stack.pop()
+                count += 1
+                min_x = min(min_x, cx)
+                max_x = max(max_x, cx)
+                min_y = min(min_y, cy)
+                max_y = max(max_y, cy)
+                for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                    if 0 <= ny < height and 0 <= nx < width and mask[ny, nx] and not seen[ny, nx]:
+                        seen[ny, nx] = True
+                        stack.append((ny, nx))
+            if count >= 8:
+                boxes.append((min_x, min_y, max_x, max_y))
+    boxes.sort()
+    return boxes
+
+
+def heron_detections(labels: "object", boxes: "object", scores: "object") -> list[tuple[int, float, tuple[float, float, float, float]]]:
+    import numpy as np
+
+    label_flat = np.rint(np.asarray(labels).reshape(-1)).astype(np.int64)
+    box_flat = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+    score_flat = np.asarray(scores, dtype=np.float64).reshape(-1)
+    rows = []
+    for i in range(score_flat.shape[0]):
+        if score_flat[i] < 0.3:
+            continue
+        box = box_flat[i]
+        rows.append((int(label_flat[i]), float(score_flat[i]), (float(box[0]), float(box[1]), float(box[2]), float(box[3]))))
+    rows.sort(key=lambda row: (row[0], row[2][0], row[2][1], -row[1]))
+    return rows
+
+
+def check_ort_outputs(binary: Path, baseline_binary: Path | None) -> list[str]:
+    import numpy as np
+    import onnxruntime as ort
+
+    sys.path.insert(0, str(REPO_ROOT / "tools"))
+    import ppocr_ort_bench as bench
+
+    errors: list[str] = []
+    cache = Path(os.environ.get("PPOCR_CACHE", "/tmp/ppocr-models"))
+    work = Path("/tmp/marrow-regression")
+    work.mkdir(parents=True, exist_ok=True)
+    paths = {
+        "det": Path("/workspace/bloodling_ocr/models/ch_PP-OCRv4_det_infer.onnx"),
+        "heron": Path("/workspace/bloodling_layout/models/heron.onnx"),
+    }
+    if not paths["det"].is_file():
+        paths["det"] = cache / "ch_PP-OCRv4_det_infer.onnx"
+    if not paths["heron"].is_file():
+        paths["heron"] = cache / "heron_model.onnx"
+    for name, path in paths.items():
+        if not path.is_file():
+            errors.append(f"missing {name} model at {path}")
+    if errors:
+        return errors
+
+    def run_binary(exe: Path, model: Path, inputs: list[Path], out_dir: Path) -> None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [str(exe), "4", str(model)]
+        if len(inputs) == 1:
+            cmd.extend([str(inputs[0]), str(out_dir / "out.npy")])
+        else:
+            cmd.extend(["--multi", str(out_dir), *[str(path) for path in inputs]])
+        env = os.environ.copy()
+        env["BLOOD_THREADS"] = "4"
+        subprocess.check_call(cmd, env=env, stdout=subprocess.DEVNULL)
+
+    det_page = bench.render_page(bench.REC_TEXTS[:8], 736, 1888)
+    det_in = work / "det.npy"
+    bench.write_npy(det_in, det_page)
+    images, sizes, images_u8, sizes_i64 = bench.heron_inputs()
+    image_path = work / "heron_images.npy"
+    size_path = work / "heron_sizes.npy"
+    bench.write_npy(image_path, images)
+    bench.write_npy(size_path, sizes)
+
+    det_session = bench.ort_session(paths["det"], 4)
+    det_ort = bench.ort_run(det_session, det_page)
+    heron_session = bench.ort_session(paths["heron"], 4)
+    heron_ort = heron_session.run(None, {"images": images_u8, "orig_target_sizes": sizes_i64})
+
+    cand_det = work / "cand_det"
+    cand_heron = work / "cand_heron"
+    run_binary(binary, paths["det"], [det_in], cand_det)
+    run_binary(binary, paths["heron"], [image_path, size_path], cand_heron)
+    det_out = np.load(cand_det / "out.npy")
+    if not tensor_within_tol(det_out, det_ort):
+        errors.append("det probability map exceeds ORT tolerance")
+    heron_labels = np.load(cand_heron / "out_0.npy")
+    heron_boxes = np.load(cand_heron / "out_1.npy")
+    heron_scores = np.load(cand_heron / "out_2.npy")
+    if not tensor_within_tol(heron_scores, heron_ort[2]):
+        errors.append("Heron scores exceed ORT tolerance")
+    keep = (heron_scores.reshape(-1) >= 0.3) | (heron_ort[2].reshape(-1) >= 0.3)
+    if np.any(keep) and not tensor_within_tol(heron_boxes.reshape(-1, 4)[keep], heron_ort[1].reshape(-1, 4)[keep]):
+        errors.append("Heron boxes exceed ORT tolerance")
+
+    if baseline_binary is not None:
+        base_det = work / "base_det"
+        base_heron = work / "base_heron"
+        run_binary(baseline_binary, paths["det"], [det_in], base_det)
+        run_binary(baseline_binary, paths["heron"], [image_path, size_path], base_heron)
+        if det_boxes(det_out) != det_boxes(np.load(base_det / "out.npy")):
+            errors.append("det probability map changed the text boxes")
+        base_rows = heron_detections(
+            np.load(base_heron / "out_0.npy"),
+            np.load(base_heron / "out_1.npy"),
+            np.load(base_heron / "out_2.npy"),
+        )
+        cand_rows = heron_detections(heron_labels, heron_boxes, heron_scores)
+        if len(base_rows) != len(cand_rows):
+            errors.append("Heron detection count differs from main")
+        else:
+            for base_row, cand_row in zip(base_rows, cand_rows):
+                if base_row[0] != cand_row[0]:
+                    errors.append("Heron detection labels differ from main")
+                    break
+                if abs(base_row[1] - cand_row[1]) > 1e-3:
+                    errors.append("Heron detection score differs from main by more than 1e-3")
+                    break
+                if box_iou(base_row[2], cand_row[2]) < 0.99:
+                    errors.append("Heron detection box IoU is below 0.99")
+                    break
+    return errors
+
+
 def main() -> int:
+    parser_ort = "--ort" in sys.argv
     checks = [
         ("recipe_signatures", check_recipe_signatures),
         ("marrow_sig_coverage", check_marrow_sig_coverage),
@@ -564,6 +739,21 @@ def main() -> int:
             failed += 1
         else:
             print(f"[PASS] {name}")
+    if parser_ort:
+        binary = Path("build/ppocr_cpu_bench")
+        baseline = None
+        if "--binary" in sys.argv:
+            binary = Path(sys.argv[sys.argv.index("--binary") + 1])
+        if "--baseline-binary" in sys.argv:
+            baseline = Path(sys.argv[sys.argv.index("--baseline-binary") + 1])
+        errs = check_ort_outputs(binary, baseline)
+        if errs:
+            print("[FAIL] ort_outputs")
+            for error_message in errs:
+                print(f"  - {error_message}")
+            failed += 1
+        else:
+            print("[PASS] ort_outputs")
     return 1 if failed else 0
 
 
