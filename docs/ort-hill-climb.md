@@ -38,6 +38,9 @@ Heron scores must stay within max abs `1e-3`. Boxes and labels must match for ev
 | fuse Conv with Relu, HardSwish, or HardSigmoid | 1588.250 | 709.466 | 3980.449 | 14.528 | 5.334 | 9.559 | kept |
 | send wide small-K GEMM through the blocked kernel | 1922.597 | 757.043 | 4028.771 | 16.995 | 5.482 | 9.670 | reverted |
 | packed 1x1 convolution with cached weight panels | 1520.510 | 603.905 | 3535.245 | 10.784 | 4.397 | 8.523 | kept |
+| Winograd F(2x2, 3x3) for stride-1 3x3 with at least 32 channels | 1538.016 | 602.181 | 4328.752 | 9.573 | 4.310 | 10.486 | reverted |
+| fuse Add with a following Relu | 1488.442 | 561.940 | 3865.297 | 13.726 | 4.250 | 9.363 | reverted |
+| SIMD spatial mean for GlobalAveragePool | 1426.629 | 602.905 | 3705.346 | 9.760 | 4.313 | 8.836 | kept |
 
 Baseline parity passed on all cases. Detection max abs stayed under `4e-4`. Recognition logits stayed under `6e-6`, and decoded text matched ONNX Runtime.
 
