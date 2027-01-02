@@ -34,6 +34,7 @@ Heron scores must stay within max abs `1e-3`. Boxes and labels must match for ev
 | direct 3x3 for large maps with at most 64 output channels | 3274.395 | 1660.975 | 5526.759 | 21.680 | 11.982 | 13.155 | kept |
 | resident Add, Mul, and Clip use the SIMD broadcast kernels | 1701.587 | 882.289 | 5475.015 | 12.606 | 6.344 | 13.114 | kept |
 | blocked GEMM for NN products with K at least 256 | 1674.015 | 782.601 | 3971.316 | 11.172 | 5.670 | 9.514 | kept |
+| SIMD row copies in stride-1 im2col | 1708.729 | 797.993 | 3862.207 | 11.788 | 5.787 | 9.462 | kept |
 
 Baseline parity passed on all cases. Detection max abs stayed under `4e-4`. Recognition logits stayed under `6e-6`, and decoded text matched ONNX Runtime.
 
@@ -46,3 +47,5 @@ The resident CPU path now sends Add, Mul, and Clip through `Context` and skips t
 Same-session medians before this change were detection `3374.926 ms`, recognition `1647.755 ms`, and Heron `5598.674 ms`. After the change, on main with the direct 3x3 kernel, they are detection `1701.587 ms`, recognition `882.289 ms`, and Heron `5475.015 ms`. Parity passed. `tools/ppocr_ort_bench.py --guard-det` fails when detection `1888x736` at 4 threads exceeds the recorded baseline by more than 10 percent.
 
 NN GEMM with `K` below `256` stays on the row kernel. Larger `K`, including Heron 3x3 im2col, uses the blocked 6x16 kernel. At 4 threads that cut Heron from `5475.015 ms` to `3971.316 ms` and recognition batch 8 from `882.289 ms` to `782.601 ms`. Detection stayed flat. Parity passed.
+
+Stride-1 im2col copies each interior output row with SIMD loads. A same-session check cut Heron from `5797.9 ms` to `4169.2 ms`. Detection was slightly faster and recognition stayed flat. The fixed benchmark medians are detection `1708.729 ms`, recognition `797.993 ms`, and Heron `3862.207 ms`. Parity passed.
