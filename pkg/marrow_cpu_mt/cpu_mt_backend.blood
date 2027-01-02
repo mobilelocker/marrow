@@ -65,7 +65,7 @@ fn micro_6x16(
     a_ld: u64,
     packed_b: [f32],
     p_len: u64,
-    mut out_tile: Vec<f32>,
+    mut out_tile: [f32],
     out_row: u64,
     out_col: u64,
     n: u64,
@@ -86,26 +86,33 @@ fn micro_6x16(
         let c41 = std.simd.f32x8.load_slice(out_tile, (out_row + 4u64) * n + out_col + 8u64)
         let c50 = std.simd.f32x8.load_slice(out_tile, (out_row + 5u64) * n + out_col)
         let c51 = std.simd.f32x8.load_slice(out_tile, (out_row + 5u64) * n + out_col + 8u64)
+        let a_row0 = a_tile[0u64..p_len]
+        let a_row1 = a_tile[a_ld..(a_ld + p_len)]
+        let a_row2 = a_tile[(2u64 * a_ld)..(2u64 * a_ld + p_len)]
+        let a_row3 = a_tile[(3u64 * a_ld)..(3u64 * a_ld + p_len)]
+        let a_row4 = a_tile[(4u64 * a_ld)..(4u64 * a_ld + p_len)]
+        let a_row5 = a_tile[(5u64 * a_ld)..(5u64 * a_ld + p_len)]
+        let b_panel = packed_b[0u64..(p_len * GEMM_NR)]
         for p in 0u64..p_len {
             let bp = p * GEMM_NR
-            let b0 = std.simd.f32x8.load_slice(packed_b, bp)
-            let b1 = std.simd.f32x8.load_slice(packed_b, bp + 8u64)
-            let a0 = std.simd.f32x8.splat(alpha * a_tile[0u64 * a_ld + p])
+            let b0 = std.simd.f32x8.load_slice(b_panel, bp)
+            let b1 = std.simd.f32x8.load_slice(b_panel, bp + 8u64)
+            let a0 = std.simd.f32x8.splat(alpha * a_row0[p])
             c00 = std.simd.f32x8.fma(a0, b0, c00)
             c01 = std.simd.f32x8.fma(a0, b1, c01)
-            let a1 = std.simd.f32x8.splat(alpha * a_tile[1u64 * a_ld + p])
+            let a1 = std.simd.f32x8.splat(alpha * a_row1[p])
             c10 = std.simd.f32x8.fma(a1, b0, c10)
             c11 = std.simd.f32x8.fma(a1, b1, c11)
-            let a2 = std.simd.f32x8.splat(alpha * a_tile[2u64 * a_ld + p])
+            let a2 = std.simd.f32x8.splat(alpha * a_row2[p])
             c20 = std.simd.f32x8.fma(a2, b0, c20)
             c21 = std.simd.f32x8.fma(a2, b1, c21)
-            let a3 = std.simd.f32x8.splat(alpha * a_tile[3u64 * a_ld + p])
+            let a3 = std.simd.f32x8.splat(alpha * a_row3[p])
             c30 = std.simd.f32x8.fma(a3, b0, c30)
             c31 = std.simd.f32x8.fma(a3, b1, c31)
-            let a4 = std.simd.f32x8.splat(alpha * a_tile[4u64 * a_ld + p])
+            let a4 = std.simd.f32x8.splat(alpha * a_row4[p])
             c40 = std.simd.f32x8.fma(a4, b0, c40)
             c41 = std.simd.f32x8.fma(a4, b1, c41)
-            let a5 = std.simd.f32x8.splat(alpha * a_tile[5u64 * a_ld + p])
+            let a5 = std.simd.f32x8.splat(alpha * a_row5[p])
             c50 = std.simd.f32x8.fma(a5, b0, c50)
             c51 = std.simd.f32x8.fma(a5, b1, c51)
         }
@@ -123,23 +130,33 @@ fn micro_6x16(
         std.simd.f32x8.store_slice(c51, mut out_tile, (out_row + 5u64) * n + out_col + 8u64)
         return ()
     }
+    if valid_n == GEMM_NR {
+        for r in 0u64..valid_m {
+            let cr = (out_row + r) * n + out_col
+            let c0 = std.simd.f32x8.load_slice(out_tile, cr)
+            let c1 = std.simd.f32x8.load_slice(out_tile, cr + 8u64)
+            let a_row = a_tile[(r * a_ld)..(r * a_ld + p_len)]
+            let b_panel = packed_b[0u64..(p_len * GEMM_NR)]
+            for p in 0u64..p_len {
+                let bp = p * GEMM_NR
+                let av8 = std.simd.f32x8.splat(alpha * a_row[p])
+                let b0 = std.simd.f32x8.load_slice(b_panel, bp)
+                let b1 = std.simd.f32x8.load_slice(b_panel, bp + 8u64)
+                c0 = std.simd.f32x8.fma(av8, b0, c0)
+                c1 = std.simd.f32x8.fma(av8, b1, c1)
+            }
+            std.simd.f32x8.store_slice(c0, mut out_tile, cr)
+            std.simd.f32x8.store_slice(c1, mut out_tile, cr + 8u64)
+        }
+        return ()
+    }
     for r in 0u64..valid_m {
         let cr = (out_row + r) * n + out_col
         for p in 0u64..p_len {
             let av = alpha * a_tile[r * a_ld + p]
             let bp = p * GEMM_NR
-            if valid_n == GEMM_NR {
-                let av8 = std.simd.f32x8.splat(av)
-                let b0 = std.simd.f32x8.load_slice(packed_b, bp)
-                let b1 = std.simd.f32x8.load_slice(packed_b, bp + 8u64)
-                let c0 = std.simd.f32x8.load_slice(out_tile, cr)
-                let c1 = std.simd.f32x8.load_slice(out_tile, cr + 8u64)
-                std.simd.f32x8.store_slice(std.simd.f32x8.fma(av8, b0, c0), mut out_tile, cr)
-                std.simd.f32x8.store_slice(std.simd.f32x8.fma(av8, b1, c1), mut out_tile, cr + 8u64)
-            } else {
-                for jj in 0u64..valid_n {
-                    out_tile[cr + jj] = out_tile[cr + jj] + av * packed_b[bp + jj]
-                }
+            for jj in 0u64..valid_n {
+                out_tile[cr + jj] = out_tile[cr + jj] + av * packed_b[bp + jj]
             }
         }
     }
@@ -153,21 +170,33 @@ fn pack_all_b(
     b: [f32],
     ldb: u64,
     n_panels: u64,
-) -> Vec<f32> {
+) -> Vec<f32> needs { std.tasks.Tasks } {
     let n_kblocks = (k + GEMM_KC - 1u64) / GEMM_KC
     let total = n_panels * n_kblocks * GEMM_KC * GEMM_NR
     let packed = Vec.with_capacity<f32>(total)
     for _z in 0u64..total { packed.push(0.0f32) }
     let kb_stride = n_panels * GEMM_KC * GEMM_NR
-    let kb: u64 = 0u64
-    let p0: u64 = 0u64
-    while p0 < k {
-        let p_len = if p0 + GEMM_KC < k { GEMM_KC } else { k - p0 }
-        let base_off = kb * kb_stride
-        pack_b_panels(trans_b, k, n, b, ldb, p0, p_len, n_panels, mut packed[base_off..(base_off + n_panels * p_len * GEMM_NR)])
-        p0 += GEMM_KC
-        kb += 1u64
+    let workers = std.tasks.Tasks.width()
+    if workers <= 1u64 || n_kblocks <= 1u64 {
+        let kb: u64 = 0u64
+        let p0: u64 = 0u64
+        while p0 < k {
+            let p_len = if p0 + GEMM_KC < k { GEMM_KC } else { k - p0 }
+            let base_off = kb * kb_stride
+            pack_b_panels(trans_b, k, n, b, ldb, p0, p_len, n_panels, mut packed[base_off..(base_off + n_panels * p_len * GEMM_NR)])
+            p0 += GEMM_KC
+            kb += 1u64
+        }
+        return packed
     }
+    // One packed B image is shared by every worker. K blocks are packed in parallel.
+    std.tasks.par_for_chunks_mut(mut packed.view_of_mut(), kb_stride, |kb: u64, mut dst: [f32]| {
+        let p0 = kb * GEMM_KC
+        if p0 < k {
+            let p_len = if p0 + GEMM_KC < k { GEMM_KC } else { k - p0 }
+            pack_b_panels(trans_b, k, n, b, ldb, p0, p_len, n_panels, mut dst[0u64..(n_panels * p_len * GEMM_NR)])
+        }
+    })
     packed
 }
 
@@ -200,11 +229,13 @@ fn compute_gemm_tile_packed(
                 let dst = r * p_len
                 let p: u64 = 0u64
                 while p + 8u64 <= p_len {
-                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(a, src + p), mut a_panel, dst + p)
+                    let av = std.simd.f32x8.load_slice(a, src + p)
+                    let scaled = if alpha == 1.0f32 { av } else { std.simd.f32x8.mul(av, std.simd.f32x8.splat(alpha)) }
+                    std.simd.f32x8.store_slice(scaled, mut a_panel, dst + p)
                     p += 8u64
                 }
                 while p < p_len {
-                    a_panel[dst + p] = a[src + p]
+                    a_panel[dst + p] = if alpha == 1.0f32 { a[src + p] } else { alpha * a[src + p] }
                     p += 1u64
                 }
             }
@@ -213,7 +244,8 @@ fn compute_gemm_tile_packed(
                 let col_a = tile_i0 + r
                 let dst = r * p_len
                 for p in 0u64..p_len {
-                    a_panel[dst + p] = a[(p0 + p) * lda + col_a]
+                    let av = a[(p0 + p) * lda + col_a]
+                    a_panel[dst + p] = if alpha == 1.0f32 { av } else { alpha * av }
                 }
             }
         }
@@ -229,7 +261,7 @@ fn compute_gemm_tile_packed(
                 let valid_m = if tile_m - r < 6u64 { tile_m - r } else { 6u64 }
                 let a_off = r * p_len
                 let a_sl = a_panel[a_off..(a_off + valid_m * p_len)]
-                micro_6x16(a_sl, p_len, pb_sl, p_len, mut out, r, j0, n, valid_m, valid_n, alpha)
+                micro_6x16(a_sl, p_len, pb_sl, p_len, mut out, r, j0, n, valid_m, valid_n, 1.0f32)
                 r += 6u64
             }
         }
@@ -237,6 +269,75 @@ fn compute_gemm_tile_packed(
         kb += 1u64
     }
     out
+}
+
+@overflow(wrap)
+fn compute_gemm_tile_into(
+    trans_a: bool,
+    tile_i0: u64,
+    tile_m: u64,
+    n: u64,
+    k: u64,
+    alpha: f32,
+    a: [f32],
+    lda: u64,
+    packed_all_b: [f32],
+    n_panels: u64,
+    mut out: [f32],
+    ldc: u64,
+) {
+    let a_panel = Vec.with_capacity<f32>(tile_m * GEMM_KC)
+    for _z in 0u64..(tile_m * GEMM_KC) { a_panel.push(0.0f32) }
+    let kb_stride = n_panels * GEMM_KC * GEMM_NR
+    let kb: u64 = 0u64
+    let p0: u64 = 0u64
+    while p0 < k {
+        let p_len = if p0 + GEMM_KC < k { GEMM_KC } else { k - p0 }
+        if !trans_a {
+            for r in 0u64..tile_m {
+                let src = (tile_i0 + r) * lda + p0
+                let dst = r * p_len
+                let p: u64 = 0u64
+                while p + 8u64 <= p_len {
+                    let av = std.simd.f32x8.load_slice(a, src + p)
+                    let scaled = if alpha == 1.0f32 { av } else { std.simd.f32x8.mul(av, std.simd.f32x8.splat(alpha)) }
+                    std.simd.f32x8.store_slice(scaled, mut a_panel, dst + p)
+                    p += 8u64
+                }
+                while p < p_len {
+                    a_panel[dst + p] = if alpha == 1.0f32 { a[src + p] } else { alpha * a[src + p] }
+                    p += 1u64
+                }
+            }
+        } else {
+            for r in 0u64..tile_m {
+                let col_a = tile_i0 + r
+                let dst = r * p_len
+                for p in 0u64..p_len {
+                    let av = a[(p0 + p) * lda + col_a]
+                    a_panel[dst + p] = if alpha == 1.0f32 { av } else { alpha * av }
+                }
+            }
+        }
+        let kb_off = kb * kb_stride
+        let pb_stride = p_len * GEMM_NR
+        for jp in 0u64..n_panels {
+            let j0 = jp * GEMM_NR
+            let valid_n = if n - j0 < GEMM_NR { n - j0 } else { GEMM_NR }
+            let pb_off = kb_off + jp * pb_stride
+            let pb_sl = packed_all_b[pb_off..(pb_off + pb_stride)]
+            let r: u64 = 0u64
+            while r < tile_m {
+                let valid_m = if tile_m - r < 6u64 { tile_m - r } else { 6u64 }
+                let a_off = r * p_len
+                let a_sl = a_panel[a_off..(a_off + valid_m * p_len)]
+                micro_6x16(a_sl, p_len, pb_sl, p_len, mut out, r, j0, ldc, valid_m, valid_n, 1.0f32)
+                r += 6u64
+            }
+        }
+        p0 += GEMM_KC
+        kb += 1u64
+    }
 }
 
 /// Same-shape NN product used by column slices. Matches the CpuSimd `f32x8` accumulation order.
@@ -533,16 +634,24 @@ pub fn gemm_f32_mt(
                         let dst = r * p_len
                         let p: u64 = 0u64
                         while p + 8u64 <= p_len {
-                            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(a, src + p), mut a_panel, dst + p)
+                            let av = std.simd.f32x8.load_slice(a, src + p)
+                            let scaled = if alpha == 1.0f32 { av } else { std.simd.f32x8.mul(av, std.simd.f32x8.splat(alpha)) }
+                            std.simd.f32x8.store_slice(scaled, mut a_panel, dst + p)
                             p += 8u64
                         }
-                        while p < p_len { a_panel[dst + p] = a[src + p]; p += 1u64 }
+                        while p < p_len {
+                            a_panel[dst + p] = if alpha == 1.0f32 { a[src + p] } else { alpha * a[src + p] }
+                            p += 1u64
+                        }
                     }
                 } else {
                     for r in 0u64..tm {
                         let col_a = i0 + r
                         let dst = r * p_len
-                        for p in 0u64..p_len { a_panel[dst + p] = a[(p0 + p) * lda + col_a] }
+                        for p in 0u64..p_len {
+                            let av = a[(p0 + p) * lda + col_a]
+                            a_panel[dst + p] = if alpha == 1.0f32 { av } else { alpha * av }
+                        }
                     }
                 }
                 let kb_off = kb * kb_stride
@@ -557,7 +666,7 @@ pub fn gemm_f32_mt(
                         let valid_m = if tm - r < 6u64 { tm - r } else { 6u64 }
                         let a_off = r * p_len
                         let a_sl = a_panel[a_off..(a_off + valid_m * p_len)]
-                        micro_6x16(a_sl, p_len, pb_sl, p_len, mut out, r, local_j, chunk_n, valid_m, valid_n, alpha)
+                        micro_6x16(a_sl, p_len, pb_sl, p_len, mut out, r, local_j, chunk_n, valid_m, valid_n, 1.0f32)
                         r += 6u64
                     }
                 }
@@ -589,6 +698,14 @@ pub fn gemm_f32_mt(
                 }
             }
         }
+        return ()
+    }
+    if ldc == n && c.len() >= m * n {
+        std.tasks.par_for_chunks_mut(mut c[0u64..(m * n)], tile_rows * n, |tid: u64, mut dst: [f32]| {
+            let i0 = tid * tile_rows
+            let tm = dst.len() / n
+            compute_gemm_tile_into(trans_a, i0, tm, n, k, alpha, a, lda, packed_all_b.view_of(), n_panels, mut dst, n)
+        })
         return ()
     }
     let tile_ids = Vec.with_capacity<u64>(n_tiles)
