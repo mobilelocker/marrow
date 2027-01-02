@@ -73,6 +73,9 @@ REC_TEXTS = (
     "HOTEL",
 )
 PARITY_ATOL = 1e-3
+GUARD_THREADS = 4
+GUARD_MIN_RUNS = 5
+GUARD_MIN_WARMUP = 1
 
 
 def sha256_file(path: Path) -> str:
@@ -328,8 +331,12 @@ def main() -> int:
     paths = {key: ensure_file(cache, MODELS[key]) for key in needed}
     charset = load_charset(paths["dict"]) if "dict" in paths else []
     thread_list = [int(item) for item in args.threads.split(",") if item]
-    if args.guard_det and thread_list != [4]:
-        thread_list = [4]
+    if args.guard_det:
+        if args.runs < GUARD_MIN_RUNS or args.warmup < GUARD_MIN_WARMUP:
+            raise SystemExit(
+                f"det guard needs at least {GUARD_MIN_WARMUP} warmup and {GUARD_MIN_RUNS} timed runs"
+            )
+        thread_list = [GUARD_THREADS]
 
     cases = []
     det_sizes = ((736, 1888),) if args.guard_det else DET_SIZES
@@ -347,8 +354,9 @@ def main() -> int:
     report = {"cases": [], "parity_atol": PARITY_ATOL}
     failed = False
     for threads in thread_list:
-        sessions = {}
-        if not args.guard_det:
+        if args.guard_det:
+            sessions = {"det": ort_session(paths["det"], GUARD_THREADS)}
+        else:
             sessions = {
                 "det": ort_session(paths["det"], threads),
                 "cls": ort_session(paths["cls"], threads),
@@ -363,11 +371,21 @@ def main() -> int:
                 binary, threads, model, inp, out, args.warmup, args.runs, args.profile
             )
             if args.guard_det:
+                ort_ms, _ort_out = time_ort(sessions["det"], array, args.warmup, args.runs)
+                if ort_ms <= 0.0:
+                    raise SystemExit("det guard ORT timing was not positive")
                 baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-                limit = float(baseline["det_1888x736_t4_ms"]) * 1.10
-                print(f"det_1888x736 threads=4 marrow_ms={marrow_ms:.3f} baseline_ms={baseline['det_1888x736_t4_ms']:.3f} limit_ms={limit:.3f}")
-                if marrow_ms > limit:
-                    print(f"det guard failed: {marrow_ms:.3f} ms exceeds {limit:.3f} ms")
+                ratio = marrow_ms / ort_ms
+                baseline_ratio = float(baseline["det_1888x736_t4_ratio"])
+                slack = float(baseline.get("limit_ratio", 1.10))
+                limit = baseline_ratio * slack
+                print(
+                    f"det_1888x736 threads={GUARD_THREADS} marrow_ms={marrow_ms:.3f} "
+                    f"ort_ms={ort_ms:.3f} ratio={ratio:.3f} baseline_ratio={baseline_ratio:.3f} "
+                    f"limit_ratio={limit:.3f}"
+                )
+                if ratio > limit:
+                    print(f"det guard failed: ratio {ratio:.3f} exceeds {limit:.3f}")
                     return 1
                 return 0
             ort_ms, ort_out = time_ort(sessions[kind], array, args.warmup, args.runs)

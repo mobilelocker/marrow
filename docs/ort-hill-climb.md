@@ -44,8 +44,10 @@ This row was measured on main `da250d0`. The same host still runs the previous b
 
 The resident CPU path now sends Add, Mul, and Clip through `Context` and skips the SIMD broadcast kernels. That is the largest remaining gap. At 4 threads detection is Conv `913.711 ms`, Add `749.074 ms`, and Clip `438.819 ms`. Recognition batch 8 is Conv `575.925 ms` and Mul `526.183 ms`. Heron is Conv `3705.879 ms` and MatMul `721.904 ms`.
 
-Same-session medians before this change were detection `3374.926 ms`, recognition `1647.755 ms`, and Heron `5598.674 ms`. After the change, on main with the direct 3x3 kernel, they are detection `1701.587 ms`, recognition `882.289 ms`, and Heron `5475.015 ms`. Parity passed. `tools/ppocr_ort_bench.py --guard-det` fails when detection `1888x736` at 4 threads exceeds the recorded baseline by more than 10 percent.
+Same-session medians before this change were detection `3374.926 ms`, recognition `1647.755 ms`, and Heron `5598.674 ms`. After the change, on main with the direct 3x3 kernel, they are detection `1701.587 ms`, recognition `882.289 ms`, and Heron `5475.015 ms`. Parity passed. `tools/ppocr_ort_bench.py --guard-det` times marrow and ONNX Runtime on detection `1888x736` at 4 threads and fails when the marrow/ORT ratio is more than 10 percent worse than the recorded ratio baseline.
 
 NN GEMM with `K` below `256` stays on the row kernel. Larger `K`, including Heron 3x3 im2col, uses the blocked 6x16 kernel. At 4 threads that cut Heron from `5475.015 ms` to `3971.316 ms` and recognition batch 8 from `882.289 ms` to `782.601 ms`. Detection stayed flat. Parity passed.
 
 Stride-1 im2col copies each interior output row with SIMD loads. A same-session check cut Heron from `5797.9 ms` to `4169.2 ms`. Detection was slightly faster and recognition stayed flat. The fixed benchmark medians are detection `1708.729 ms`, recognition `797.993 ms`, and Heron `3862.207 ms`. Parity passed.
+
+The CI detection guard now times marrow and ONNX Runtime on the same `1888x736` graph at 4 threads. Each side uses the median of 5 warm runs. The recorded ratio baseline is `11.487`. The guard fails when a later ratio is more than 10 percent worse than that baseline.
