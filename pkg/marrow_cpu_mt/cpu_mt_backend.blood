@@ -827,23 +827,31 @@ fn compute_dwconv_plane_into(
     mut out: [f32],
     out_base: u64,
 ) {
-    let hw_out = h_out * w_out
     let ch = plane % c_in
     let bv = if has_bias { bias[ch] } else { 0.0f32 }
-    for p in 0u64..hw_out { out[out_base + p] = bv }
     let in_base = plane * h_in * w_in
     let w_base = ch * kh * kw
-    for ky in 0u64..kh {
-        for kx in 0u64..kw {
-            let wv = weight[w_base + ky * kw + kx]
-            let w8 = std.simd.f32x8.splat(wv)
-            for oh in 0u64..h_out {
-                let ih = oh.to_i64() * stride_h - pad_h + ky.to_i64() * dil_h
-                if ih < 0i64 || ih >= h_in.to_i64() { continue }
-                let in_row = in_base + ih.to_u64() * w_in
-                let out_row = out_base + oh * w_out
-                if stride_w == 1i64 {
-                    let iw0 = -pad_w + kx.to_i64() * dil_w
+    let bias8 = std.simd.f32x8.splat(bv)
+    for oh in 0u64..h_out {
+        let out_row = out_base + oh * w_out
+        let j = 0u64
+        while j + 8u64 <= w_out {
+            std.simd.f32x8.store_slice(bias8, mut out, out_row + j)
+            j += 8u64
+        }
+        while j < w_out {
+            out[out_row + j] = bv
+            j += 1u64
+        }
+        for ky in 0u64..kh {
+            let ih = oh.to_i64() * stride_h - pad_h + ky.to_i64() * dil_h
+            if ih < 0i64 || ih >= h_in.to_i64() { continue }
+            let in_row = in_base + ih.to_u64() * w_in
+            for kx in 0u64..kw {
+                let wv = weight[w_base + ky * kw + kx]
+                let w8 = std.simd.f32x8.splat(wv)
+                if stride_w == 1i64 && dil_w == 1i64 {
+                    let iw0 = -pad_w + kx.to_i64()
                     let ow_start: u64 = if iw0 < 0i64 { (-iw0).to_u64() } else { 0u64 }
                     let max_ow_i = w_in.to_i64() - iw0
                     let ow_end: u64 = if max_ow_i <= 0i64 { 0u64 } else if max_ow_i.to_u64() < w_out { max_ow_i.to_u64() } else { w_out }
