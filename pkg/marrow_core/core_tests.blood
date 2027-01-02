@@ -135,6 +135,23 @@ test "tier0 steady-state loop passes zero steady heap allocs over 1000 steps" {
     }
 }
 
+test "scalar broadcast and clamp use the contiguous kernels" {
+    provide { Backend.CpuSimd } {
+        let ctx = Context.default(3u64)
+        let x = ctx.from_f32_slice([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], [1u64, 1u64, 1u64, 9u64], false) catch { _ => { assert(false); return } }
+        let scale = ctx.from_f32_slice([2.0f32], [1u64], false) catch { _ => { assert(false); return } }
+        let prod = ctx.mul(scale, x) catch { _ => { assert(false); return } }
+        let prod_v = ctx.to_f32_vec(prod) catch { _ => { assert(false); return } }
+        assert(prod_v[0u64] == 2.0f32 && prod_v[8u64] == 18.0f32)
+        let shifted = ctx.sub(scale, x) catch { _ => { assert(false); return } }
+        let shifted_v = ctx.to_f32_vec(shifted) catch { _ => { assert(false); return } }
+        assert(shifted_v[0u64] == 1.0f32 && shifted_v[8u64] == -7.0f32)
+        let clipped = ctx.clamp(x, 3.0f32, 7.0f32) catch { _ => { assert(false); return } }
+        let clipped_v = ctx.to_f32_vec(clipped) catch { _ => { assert(false); return } }
+        assert(clipped_v[0u64] == 3.0f32 && clipped_v[4u64] == 5.0f32 && clipped_v[8u64] == 7.0f32)
+    }
+}
+
 test "tier0 arithmetic broadcast gemm norms softmax and embedding" {
     provide { Backend.CpuSimd } {
         let ctx = Context.default(7u64)

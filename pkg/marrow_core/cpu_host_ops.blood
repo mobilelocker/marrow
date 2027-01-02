@@ -63,6 +63,39 @@ pub fn cpu_channel_f32(kind: u8, input: [f32], channel: [f32], mut out: [f32], b
     }
 }
 
+/// Apply `scale - x` or `scale / x` across a contiguous span.
+pub fn cpu_scalar_lhs_f32(kind: u8, scale: f32, input: [f32], mut out: [f32]) {
+    let sv = std.simd.f32x8.splat(scale)
+    let i = 0u64
+    while i + 8u64 <= out.len() {
+        let xv = std.simd.f32x8.load_slice(input, i)
+        let rv = if kind == 1u8 { std.simd.f32x8.sub(sv, xv) } else { std.simd.f32x8.div(sv, xv) }
+        std.simd.f32x8.store_slice(rv, mut out, i)
+        i += 8u64
+    }
+    while i < out.len() {
+        out[i] = if kind == 1u8 { scale - input[i] } else { scale / input[i] }
+        i += 1u64
+    }
+}
+
+/// Clamp a contiguous span with SIMD min and max.
+pub fn cpu_clamp_f32(input: [f32], min_val: f32, max_val: f32, mut out: [f32]) {
+    let lo = std.simd.f32x8.splat(min_val)
+    let hi = std.simd.f32x8.splat(max_val)
+    let i = 0u64
+    while i + 8u64 <= out.len() {
+        let xv = std.simd.f32x8.load_slice(input, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.max(xv, lo), hi), mut out, i)
+        i += 8u64
+    }
+    while i < out.len() {
+        let v = input[i]
+        out[i] = if v < min_val { min_val } else if v > max_val { max_val } else { v }
+        i += 1u64
+    }
+}
+
 pub fn cpu_unary_f32(kind: u8, alpha: f32, beta: f32, input: [f32], mut out: [f32]) {
     for i in 0u64..out.len() {
         let x = input[i]

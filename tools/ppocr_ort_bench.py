@@ -313,6 +313,8 @@ def main() -> int:
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--json-out", default="")
+    parser.add_argument("--guard-det", action="store_true")
+    parser.add_argument("--baseline", default=str(Path(__file__).with_name("ppocr_det_baseline.json")))
     args = parser.parse_args()
 
     cache = Path(args.cache)
@@ -322,36 +324,53 @@ def main() -> int:
     if not binary.is_file():
         raise SystemExit(f"missing marrow bench binary {binary}")
 
-    paths = {key: ensure_file(cache, spec) for key, spec in MODELS.items()}
-    charset = load_charset(paths["dict"])
+    needed = ("det",) if args.guard_det else tuple(MODELS)
+    paths = {key: ensure_file(cache, MODELS[key]) for key in needed}
+    charset = load_charset(paths["dict"]) if "dict" in paths else []
     thread_list = [int(item) for item in args.threads.split(",") if item]
+    if args.guard_det and thread_list != [4]:
+        thread_list = [4]
 
     cases = []
-    for height, width in DET_SIZES:
+    det_sizes = ((736, 1888),) if args.guard_det else DET_SIZES
+    for height, width in det_sizes:
         page = render_page(REC_TEXTS[:8], height, width)
         cases.append(("det", f"det_{width}x{height}", paths["det"], page))
-    cases.append(("cls", "cls_6", paths["cls"], cls_batch()))
-    cases.append(("rec", "rec_8", paths["rec"], rec_batch(8)))
-    cases.append(("rec", "rec_16", paths["rec"], rec_batch(16)))
-    heron_images, heron_sizes, heron_images_u8, heron_sizes_i64 = heron_inputs()
+    if not args.guard_det:
+        cases.append(("cls", "cls_6", paths["cls"], cls_batch()))
+        cases.append(("rec", "rec_8", paths["rec"], rec_batch(8)))
+        cases.append(("rec", "rec_16", paths["rec"], rec_batch(16)))
+    heron_images = heron_sizes = heron_images_u8 = heron_sizes_i64 = None
+    if not args.guard_det:
+        heron_images, heron_sizes, heron_images_u8, heron_sizes_i64 = heron_inputs()
 
     report = {"cases": [], "parity_atol": PARITY_ATOL}
     failed = False
     for threads in thread_list:
-        sessions = {
-            "det": ort_session(paths["det"], threads),
-            "cls": ort_session(paths["cls"], threads),
-            "rec": ort_session(paths["rec"], threads),
-            "heron": ort_session(paths["heron"], threads),
-        }
+        sessions = {}
+        if not args.guard_det:
+            sessions = {
+                "det": ort_session(paths["det"], threads),
+                "cls": ort_session(paths["cls"], threads),
+                "rec": ort_session(paths["rec"], threads),
+                "heron": ort_session(paths["heron"], threads),
+            }
         for kind, name, model, array in cases:
             inp = work / f"{name}.npy"
             out = work / f"{name}_marrow.npy"
             write_npy(inp, array)
-            ort_ms, ort_out = time_ort(sessions[kind], array, args.warmup, args.runs)
             marrow_ms, profile_rows = time_marrow(
                 binary, threads, model, inp, out, args.warmup, args.runs, args.profile
             )
+            if args.guard_det:
+                baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+                limit = float(baseline["det_1888x736_t4_ms"]) * 1.10
+                print(f"det_1888x736 threads=4 marrow_ms={marrow_ms:.3f} baseline_ms={baseline['det_1888x736_t4_ms']:.3f} limit_ms={limit:.3f}")
+                if marrow_ms > limit:
+                    print(f"det guard failed: {marrow_ms:.3f} ms exceeds {limit:.3f} ms")
+                    return 1
+                return 0
+            ort_ms, ort_out = time_ort(sessions[kind], array, args.warmup, args.runs)
             marrow_out = np.load(out)
             diff = max_abs(marrow_out, ort_out)
             row = {
@@ -388,6 +407,8 @@ def main() -> int:
                 for op, info in sorted(profile_rows.items(), key=lambda item: -item[1]["ms"]):
                     print(f"  op {op} calls={info['calls']} ms={info['ms']:.3f}")
 
+        if args.guard_det:
+            continue
         heron_dir = work / f"heron_t{threads}"
         write_npy(work / "heron_images.npy", heron_images)
         write_npy(work / "heron_sizes.npy", heron_sizes)
