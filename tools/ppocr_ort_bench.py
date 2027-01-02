@@ -25,26 +25,31 @@ MODELS = {
         "file": "ch_PP-OCRv4_det_infer.onnx",
         "url": "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
         "sha256": "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+        "env": "PPOCR_DET",
     },
     "cls": {
         "file": "ch_ppocr_mobile_v2.0_cls_infer.onnx",
         "url": "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv1/ch_ppocr_mobile_v2.0_cls_infer.onnx",
         "sha256": "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c",
+        "env": "PPOCR_CLS",
     },
     "rec": {
         "file": "en_PP-OCRv4_rec_infer.onnx",
         "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv4/rec/en_PP-OCRv4_rec_mobile.onnx",
         "sha256": "e8770c967605983d1570cdf5352041dfb68fa0c21664f49f47b155abd3e0e318",
+        "env": "PPOCR_REC",
     },
     "dict": {
         "file": "en_dict.txt",
         "url": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/paddle/PP-OCRv4/rec/en_PP-OCRv4_rec_mobile/en_dict.txt",
         "sha256": "5662df9d2d03f0e8ca0d3b0649d6acbab904b6a14b3d3521463c71c37c668ce3",
+        "env": "PPOCR_DICT",
     },
     "heron": {
         "file": "heron_model.onnx",
         "url": "https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/40bde044036bb181c130ddf6c51792187268748f/model.onnx",
         "sha256": "59c81a3a2923042d85034ffc487f8f47e4854117e879aef89b2b9f728fb4922a",
+        "env": "HERON_ONNX",
     },
 }
 
@@ -79,6 +84,11 @@ def sha256_file(path: Path) -> str:
 
 
 def ensure_file(cache: Path, spec: dict) -> Path:
+    env_path = os.environ.get(spec.get("env", ""), "")
+    if env_path:
+        pinned = Path(env_path)
+        if pinned.is_file() and sha256_file(pinned) == spec["sha256"]:
+            return pinned
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / spec["file"]
     if path.is_file() and sha256_file(path) == spec["sha256"]:
@@ -291,7 +301,11 @@ def max_abs(a: np.ndarray, b: np.ndarray) -> float:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cache", default="/tmp/ppocr-models")
+    default_cache = os.environ.get("PPOCR_CACHE")
+    if not default_cache:
+        model_cache = os.environ.get("MARROW_MODEL_CACHE")
+        default_cache = str(Path(model_cache) / "ppocr") if model_cache else "/tmp/ppocr-models"
+    parser.add_argument("--cache", default=default_cache)
     parser.add_argument("--work", default="/tmp/ppocr-bench")
     parser.add_argument("--binary", default="build/ppocr_cpu_bench")
     parser.add_argument("--threads", default="1,4")
