@@ -436,7 +436,7 @@ pub fn gemm_f32_mt(
     }
 
     // Small K stays on the row kernel. Large K, including Heron 3x3 im2col, uses the blocked path.
-    if k < 256u64 && (n * k) >= 32768u64 && !trans_a && !trans_b {
+    if k < 256u64 && m < 64u64 && (n * k) >= 32768u64 && !trans_a && !trans_b {
         let workers = std.tasks.Tasks.width()
         if workers <= 1u64 {
             provide { marrow_core.Backend.CpuSimd } {
